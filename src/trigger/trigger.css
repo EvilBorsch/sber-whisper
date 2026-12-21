@@ -75,8 +75,8 @@ body,
   animation: trigger-nudge 420ms var(--ease-out-expo) backwards;
 }
 
-.trigger-hit:hover .trigger-disc,
-.trigger-hit:focus-visible .trigger-disc {
+.trigger-hit.mode-idle:hover .trigger-disc,
+.trigger-hit.mode-idle:focus-visible .trigger-disc {
   opacity: 1;
   background: var(--accent-fill);
   border-color: var(--accent-fill);
@@ -85,6 +85,68 @@ body,
     0 6px 16px -3px color-mix(in srgb, var(--accent-fill) 48%, rgba(0, 0, 0, 0.35)),
     0 0 0 1px rgba(255, 255, 255, 0.24);
   transform: scale(1.07);
+}
+
+/* Активная запись: кнопка превращается в красный Apple Stop прямо под курсором */
+.trigger-hit.mode-recording .trigger-disc {
+  opacity: 1;
+  background: var(--semantic-recording);
+  border-color: rgba(255, 255, 255, 0.28);
+  color: #ffffff;
+  box-shadow:
+    0 4px 14px -2px color-mix(in srgb, var(--semantic-recording) 58%, rgba(0, 0, 0, 0.36)),
+    0 0 0 2px color-mix(in srgb, var(--semantic-recording) 34%, transparent);
+  animation: stop-breathe 1.6s ease-in-out infinite;
+}
+
+.trigger-hit.mode-recording:hover .trigger-disc,
+.trigger-hit.mode-recording:focus-visible .trigger-disc {
+  background: color-mix(in srgb, var(--semantic-recording) 86%, #000000);
+  transform: scale(1.07);
+}
+
+/* Распознавание: компактный спиннер в синей капсуле */
+.trigger-hit.mode-transcribing .trigger-disc {
+  opacity: 1;
+  background: var(--accent-fill);
+  border-color: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+  box-shadow:
+    0 4px 14px -2px color-mix(in srgb, var(--accent-fill) 52%, rgba(0, 0, 0, 0.32)),
+    0 0 0 1px rgba(255, 255, 255, 0.22);
+}
+
+.trigger-hit:active .trigger-disc,
+.trigger-hit.is-pressed .trigger-disc {
+  opacity: 1;
+  transform: scale(0.93);
+}
+
+.trigger-mic {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  animation: glyph-in 160ms var(--ease-out-expo) both;
+}
+
+.trigger-stop {
+  width: 16px;
+  height: 16px;
+  fill: currentColor;
+  animation: glyph-in 160ms var(--ease-out-expo) both;
+}
+
+.trigger-spinner {
+  width: 17px;
+  height: 17px;
+  stroke: currentColor;
+  stroke-width: 1.85;
+  stroke-linecap: round;
+  animation: trigger-spin 0.85s linear infinite;
 }
 
 @keyframes trigger-nudge {
@@ -97,23 +159,37 @@ body,
   }
 }
 
-.trigger-hit:active .trigger-disc,
-.trigger-hit.is-pressed .trigger-disc {
-  opacity: 1;
-  background: var(--accent-fill-hover);
-  border-color: var(--accent-fill-hover);
-  color: #ffffff;
-  transform: scale(0.93);
+@keyframes glyph-in {
+  from {
+    opacity: 0;
+    transform: scale(0.76);
+  }
+
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
 }
 
-.trigger-mic {
-  width: 17px;
-  height: 17px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
+@keyframes stop-breathe {
+  0%,
+  100% {
+    box-shadow:
+      0 4px 14px -2px color-mix(in srgb, var(--semantic-recording) 56%, rgba(0, 0, 0, 0.36)),
+      0 0 0 2px color-mix(in srgb, var(--semantic-recording) 30%, transparent);
+  }
+
+  50% {
+    box-shadow:
+      0 4px 16px -2px color-mix(in srgb, var(--semantic-recording) 64%, rgba(0, 0, 0, 0.36)),
+      0 0 0 4px color-mix(in srgb, var(--semantic-recording) 22%, transparent);
+  }
+}
+
+@keyframes trigger-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -123,8 +199,15 @@ body,
     transition: opacity 120ms ease-out;
   }
 
-  .trigger-hit.is-visible .trigger-disc {
+  .trigger-hit.is-visible .trigger-disc,
+  .trigger-hit.mode-recording .trigger-disc,
+  .trigger-mic,
+  .trigger-stop {
     animation: none;
+  }
+
+  .trigger-spinner {
+    animation-duration: 1.8s;
   }
 
   .trigger-disc {

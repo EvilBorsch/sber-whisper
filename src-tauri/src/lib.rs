@@ -270,6 +270,21 @@ pub fn hide_popup_inner(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+fn current_trigger_mode(app: &AppHandle) -> &'static str {
+    let shared = app.state::<SharedState>();
+    let phase = shared
+        .machine
+        .lock()
+        .map(|m| m.phase)
+        .unwrap_or(sber_whisper_core::DictationPhase::Idle);
+    match phase {
+        sber_whisper_core::DictationPhase::Idle => "idle",
+        sber_whisper_core::DictationPhase::Starting
+        | sber_whisper_core::DictationPhase::Recording => "recording",
+        sber_whisper_core::DictationPhase::Transcribing => "transcribing",
+    }
+}
+
 pub(crate) fn show_trigger_window(app: &AppHandle, x: i32, y: i32, app_name: &str) {
     if let Ok(trigger) = trigger_window(app) {
         let was_visible = trigger.is_visible().unwrap_or(false);
@@ -301,6 +316,7 @@ pub(crate) fn show_trigger_window(app: &AppHandle, x: i32, y: i32, app_name: &st
             app,
             &TriggerStatePayload {
                 visible: true,
+                mode: current_trigger_mode(app).to_string(),
                 app_name: app_name.to_string(),
                 x,
                 y,
@@ -325,6 +341,7 @@ pub(crate) fn hide_trigger_window(app: &AppHandle) {
         app,
         &TriggerStatePayload {
             visible: false,
+            mode: "idle".to_string(),
             app_name: String::new(),
             x: 0,
             y: 0,

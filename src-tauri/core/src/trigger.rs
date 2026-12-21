@@ -73,6 +73,7 @@ pub struct InputTriggerController {
     ignored_apps: Vec<String>,
     last_target: Option<FocusKey>,
     dismissed_target: Option<FocusKey>,
+    last_shown: Option<(i32, i32, String)>,
 }
 
 impl InputTriggerController {
@@ -84,6 +85,7 @@ impl InputTriggerController {
             ignored_apps: Vec::new(),
             last_target: None,
             dismissed_target: None,
+            last_shown: None,
         }
     }
 
@@ -102,6 +104,7 @@ impl InputTriggerController {
         if !enabled {
             self.last_target = None;
             self.dismissed_target = None;
+            self.last_shown = None;
         }
     }
 
@@ -109,6 +112,7 @@ impl InputTriggerController {
         if let Some(target) = self.last_target.clone() {
             self.dismissed_target = Some(target);
         }
+        self.last_shown = None;
     }
 
     pub fn evaluate(
@@ -127,13 +131,23 @@ impl InputTriggerController {
         dictation_active: bool,
         scale: f64,
     ) -> TriggerDecision {
-        if !self.enabled || dictation_active {
+        if !self.enabled {
+            self.last_shown = None;
+            return TriggerDecision::Hide;
+        }
+
+        // Во время диктовки держим кнопку на месте, чтобы она работала как кнопка Stop.
+        if dictation_active {
+            if let Some((x, y, app_name)) = self.last_shown.clone() {
+                return TriggerDecision::Show { x, y, app_name };
+            }
             return TriggerDecision::Hide;
         }
 
         let Some(input) = input else {
             self.last_target = None;
             self.dismissed_target = None;
+            self.last_shown = None;
             return TriggerDecision::Hide;
         };
 
@@ -154,6 +168,7 @@ impl InputTriggerController {
         {
             self.last_target = None;
             self.dismissed_target = None;
+            self.last_shown = None;
             return TriggerDecision::Hide;
         }
 
@@ -167,6 +182,7 @@ impl InputTriggerController {
         self.last_target = Some(key.clone());
 
         if self.dismissed_target.as_ref() == Some(&key) {
+            self.last_shown = None;
             return TriggerDecision::Hide;
         }
 
@@ -185,6 +201,7 @@ impl InputTriggerController {
         } else {
             compute_badge_position(input.rect, monitor, badge_size, gap, margin)
         };
+        self.last_shown = Some((x, y, input.app_name.clone()));
         TriggerDecision::Show {
             x,
             y,
@@ -461,20 +478,20 @@ mod tests {
         let mon = Some(hd_monitor());
         let input = sample_input();
 
+        // Если диктовку запустили хоткеем без показанного триггера — кнопка не появляется.
         assert_eq!(
             ctrl.evaluate(Some(&input), mon, true),
             TriggerDecision::Hide
         );
 
         // Пока фокус в поле ввода, иконка остаётся видимой как мягкое напоминание о диктовке.
-        for _ in 0..3 {
-            assert!(matches!(
-                ctrl.evaluate(Some(&input), mon, false),
-                TriggerDecision::Show { .. }
-            ));
-        }
+        let shown = ctrl.evaluate(Some(&input), mon, false);
+        assert!(matches!(shown, TriggerDecision::Show { .. }));
 
-        // Потеря фокуса скрывает иконку.
+        // После старта диктовки кнопка остаётся на месте (заморожена), чтобы превратиться в Stop.
+        assert_eq!(ctrl.evaluate(None, mon, true), shown);
+
+        // Потеря фокуса после окончания диктовки скрывает иконку.
         assert_eq!(ctrl.evaluate(None, mon, false), TriggerDecision::Hide);
     }
 

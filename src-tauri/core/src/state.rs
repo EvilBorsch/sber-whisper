@@ -87,7 +87,6 @@ impl DictationMachine {
         self.last_error = None;
 
         vec![
-            MachineEffect::HideTrigger,
             MachineEffect::ShowPopup,
             MachineEffect::EmitAsrEvent(json!({
                 "event": "dictation_starting",
@@ -119,18 +118,8 @@ impl DictationMachine {
     }
 
     pub fn on_start_from_trigger(&mut self) -> Vec<MachineEffect> {
-        match self.phase {
-            DictationPhase::Idle => self.start_fresh_session(),
-            DictationPhase::Transcribing => {
-                let old_session = self.session_id;
-                let mut effects = vec![MachineEffect::SendCancel {
-                    session_id: old_session,
-                }];
-                effects.extend(self.start_fresh_session());
-                effects
-            }
-            DictationPhase::Starting | DictationPhase::Recording => Vec::new(),
-        }
+        // Повторный клик по кнопке триггера во время записи останавливает диктовку (кнопка Stop).
+        self.on_toggle()
     }
 
     pub fn on_cancel(&mut self) -> Vec<MachineEffect> {
@@ -328,7 +317,6 @@ mod tests {
         assert_eq!(
             effects,
             vec![
-                MachineEffect::HideTrigger,
                 MachineEffect::ShowPopup,
                 MachineEffect::EmitAsrEvent(json!({
                     "event": "dictation_starting",
@@ -447,15 +435,18 @@ mod tests {
     }
 
     #[test]
-    fn start_from_trigger_ignores_when_already_recording() {
+    fn start_from_trigger_toggles_into_stop_when_already_recording() {
         let mut machine = DictationMachine::new();
         let _ = machine.on_start_from_trigger();
         assert_eq!(machine.phase, DictationPhase::Starting);
         assert_eq!(machine.session_id, 1);
 
-        let ignored = machine.on_start_from_trigger();
-        assert!(ignored.is_empty());
-        assert_eq!(machine.session_id, 1);
+        let stop = machine.on_start_from_trigger();
+        assert_eq!(machine.phase, DictationPhase::Transcribing);
+        assert_eq!(
+            stop,
+            vec![MachineEffect::SendStopAndTranscribe { session_id: 1 }]
+        );
     }
 
     #[test]

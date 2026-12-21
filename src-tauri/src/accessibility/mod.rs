@@ -38,6 +38,7 @@ pub struct AccessibilityStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TriggerStatePayload {
     pub visible: bool,
+    pub mode: String,
     pub app_name: String,
     pub x: i32,
     pub y: i32,

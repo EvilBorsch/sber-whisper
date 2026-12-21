@@ -45,8 +45,11 @@ export interface RuntimeStatus {
   sidecar_running: boolean;
 }
 
+export type TriggerMode = "idle" | "recording" | "transcribing";
+
 export interface TriggerStateEvent {
   visible: boolean;
+  mode?: TriggerMode;
   app_name: string;
   x: number;
   y: number;
