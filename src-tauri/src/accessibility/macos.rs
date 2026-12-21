@@ -437,13 +437,13 @@ fn copy_caret_rect(element: AXUIElementRef) -> Option<ScreenRect> {
             &mut rect as *mut CGRect as *mut c_void,
         )
     };
-    if !ok || rect.size.height < 6.0 {
+    if !ok || rect.size.height < 1.0 {
         return None;
     }
     Some(ScreenRect {
-        x: rect.origin.x.round() as i32,
+        x: (rect.origin.x + rect.size.width).round() as i32,
         y: rect.origin.y.round() as i32,
-        width: rect.size.width.max(1.0).round() as i32,
-        height: rect.size.height.round() as i32,
+        width: 2,
+        height: rect.size.height.max(20.0).round() as i32,
     })
 }

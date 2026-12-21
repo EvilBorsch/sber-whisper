@@ -2,11 +2,11 @@ use serde::{Deserialize, Serialize};
 
 const DEFAULT_BADGE_SIZE: i32 = 44;
 const INPUT_GAP: i32 = 6;
-const CARET_GAP: i32 = 14;
+const CARET_GAP: i32 = 8;
 const MONITOR_MARGIN: i32 = 8;
 const MIN_INPUT_WIDTH: i32 = 24;
 const MIN_INPUT_HEIGHT: i32 = 12;
-const MIN_CARET_HEIGHT: i32 = 6;
+const MIN_CARET_HEIGHT: i32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenRect {
@@ -572,11 +572,11 @@ mod tests {
             height: 20,
         });
 
-        // Бейдж ставится прямо рядом с кареткой (260 + 2 + 14 = 276), а не у правого края 1400px-редактора.
+        // Бейдж ставится прямо рядом с кареткой (260 + 2 + 8 = 270), а не у правого края 1400px-редактора.
         assert_eq!(
             ctrl.evaluate(Some(&editor), mon, false),
             TriggerDecision::Show {
-                x: 276,
+                x: 270,
                 y: 208, // 220 + (20 - 44) / 2
                 app_name: "Chrome.exe".to_string(),
             }
@@ -611,11 +611,11 @@ mod tests {
             height: 20,
         });
 
-        // Справа от каретки места нет -> бейдж уходит слева от каретки (1890 - 44 - 14 = 1832).
+        // Справа от каретки места нет -> бейдж уходит слева от каретки (1890 - 44 - 8 = 1838).
         assert_eq!(
             ctrl.evaluate(Some(&input), mon, false),
             TriggerDecision::Show {
-                x: 1832,
+                x: 1838,
                 y: 198,
                 app_name: "Chrome.exe".to_string(),
             }

@@ -43,14 +43,17 @@ def emit_focus(acc):
                 if ti is not None:
                     offset = ti.get_caret_offset()
                     cext = ti.get_character_extents(max(0, offset), Atspi.CoordType.SCREEN)
+                    used_prev = False
                     if cext.height <= 0 and offset > 0:
                         cext = ti.get_character_extents(offset - 1, Atspi.CoordType.SCREEN)
-                    if cext.height >= 6:
+                        used_prev = True
+                    if cext.height >= 1:
+                        cx = int(cext.x + cext.width) if used_prev else int(cext.x)
                         caret = {
-                            'x': int(cext.x),
+                            'x': cx,
                             'y': int(cext.y),
-                            'width': max(1, int(cext.width)),
-                            'height': int(cext.height),
+                            'width': 2,
+                            'height': max(20, int(cext.height)),
                         }
             except Exception:
                 caret = None

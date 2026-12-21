@@ -21,7 +21,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
     IUIAutomationTextPattern2, IUIAutomationTextRange, IUIAutomationValuePattern,
-    UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character,
+    TextUnit_Line, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
     UIA_TextEditPatternId, UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -135,7 +136,7 @@ impl FocusPoller {
 
         let (rect, monitor, scale) = physical_rect_and_monitor(raw_rect);
         let caret = if is_editable && !is_password {
-            query_caret_rect(&elem).or_else(query_win32_caret_rect)
+            query_caret_rect(&elem, scale).or_else(query_win32_caret_rect)
         } else {
             None
         };
@@ -164,13 +165,13 @@ impl Drop for FocusPoller {
     }
 }
 
-fn query_caret_rect(elem: &IUIAutomationElement) -> Option<ScreenRect> {
+fn query_caret_rect(elem: &IUIAutomationElement, scale: f64) -> Option<ScreenRect> {
     if let Ok(tp2) =
         unsafe { elem.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) }
     {
         let mut is_active = windows::core::BOOL(0);
         if let Ok(range) = unsafe { tp2.GetCaretRange(&mut is_active) } {
-            if let Some(rect) = first_rect_from_text_range(&range) {
+            if let Some(rect) = caret_rect_from_text_range(&range, scale) {
                 return Some(rect);
             }
         }
@@ -183,7 +184,7 @@ fn query_caret_rect(elem: &IUIAutomationElement) -> Option<ScreenRect> {
             let count = unsafe { selection.Length().unwrap_or(0) };
             if count > 0 {
                 if let Ok(range) = unsafe { selection.GetElement(0) } {
-                    if let Some(rect) = first_rect_from_text_range(&range) {
+                    if let Some(rect) = caret_rect_from_text_range(&range, scale) {
                         return Some(rect);
                     }
                 }
@@ -194,13 +195,90 @@ fn query_caret_rect(elem: &IUIAutomationElement) -> Option<ScreenRect> {
     None
 }
 
-fn first_rect_from_text_range(range: &IUIAutomationTextRange) -> Option<ScreenRect> {
+// Chromium/Electron для свёрнутого диапазона часто отдают пустой массив прямоугольников,
+// поэтому при пустом ответе берём границу соседнего символа или строки.
+fn caret_rect_from_text_range(range: &IUIAutomationTextRange, scale: f64) -> Option<ScreenRect> {
+    let min_line_h = (22.0 * scale).round().max(16.0);
+
+    if let Some((left, top, width, height)) = last_rect_from_text_range(range) {
+        return Some(ScreenRect {
+            x: (left + width).round() as i32,
+            y: top.round() as i32,
+            width: 2,
+            height: height.max(min_line_h).round() as i32,
+        });
+    }
+
+    if let Ok(prev_range) = unsafe { range.Clone() } {
+        let moved = unsafe {
+            prev_range
+                .MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -1)
+                .unwrap_or(0)
+        };
+        if moved != 0 {
+            if let Some((left, top, width, height)) = last_rect_from_text_range(&prev_range) {
+                return Some(ScreenRect {
+                    x: (left + width).round() as i32,
+                    y: top.round() as i32,
+                    width: 2,
+                    height: height.max(min_line_h).round() as i32,
+                });
+            }
+        }
+    }
+
+    if let Ok(next_range) = unsafe { range.Clone() } {
+        let moved = unsafe {
+            next_range
+                .MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, 1)
+                .unwrap_or(0)
+        };
+        if moved != 0 {
+            if let Some((left, top, _width, height)) = first_rect_from_text_range(&next_range) {
+                return Some(ScreenRect {
+                    x: left.round() as i32,
+                    y: top.round() as i32,
+                    width: 2,
+                    height: height.max(min_line_h).round() as i32,
+                });
+            }
+        }
+    }
+
+    if let Ok(line_range) = unsafe { range.Clone() } {
+        if unsafe { line_range.ExpandToEnclosingUnit(TextUnit_Line) }.is_ok() {
+            if let Some((left, top, width, height)) = last_rect_from_text_range(&line_range) {
+                return Some(ScreenRect {
+                    x: (left + width).round() as i32,
+                    y: top.round() as i32,
+                    width: 2,
+                    height: height.max(min_line_h).round() as i32,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+fn first_rect_from_text_range(range: &IUIAutomationTextRange) -> Option<(f64, f64, f64, f64)> {
+    extract_rect_from_text_range(range, false)
+}
+
+fn last_rect_from_text_range(range: &IUIAutomationTextRange) -> Option<(f64, f64, f64, f64)> {
+    extract_rect_from_text_range(range, true)
+}
+
+fn extract_rect_from_text_range(
+    range: &IUIAutomationTextRange,
+    pick_last: bool,
+) -> Option<(f64, f64, f64, f64)> {
     let sa = unsafe { range.GetBoundingRectangles().ok()? };
     if sa.is_null() {
         return None;
     }
 
-    let result = unsafe {
+    unsafe {
         let lbound = SafeArrayGetLBound(sa, 1).ok();
         let ubound = SafeArrayGetUBound(sa, 1).ok();
         let mut out = None;
@@ -210,8 +288,11 @@ fn first_rect_from_text_range(range: &IUIAutomationTextRange) -> Option<ScreenRe
                 let mut data_ptr = std::ptr::null_mut();
                 if SafeArrayAccessData(sa, &mut data_ptr).is_ok() && !data_ptr.is_null() {
                     let values = std::slice::from_raw_parts(data_ptr as *const f64, count as usize);
-                    // Берём последний прямоугольник диапазона — при выделении текста каретка стоит в конце.
-                    let base = ((count / 4 - 1) * 4) as usize;
+                    let base = if pick_last {
+                        ((count / 4 - 1) * 4) as usize
+                    } else {
+                        0
+                    };
                     let left = values[base];
                     let top = values[base + 1];
                     let width = values[base + 2];
@@ -220,14 +301,10 @@ fn first_rect_from_text_range(range: &IUIAutomationTextRange) -> Option<ScreenRe
                         && top.is_finite()
                         && width.is_finite()
                         && height.is_finite()
-                        && height >= 6.0
+                        && width >= 0.0
+                        && height >= 1.0
                     {
-                        out = Some(ScreenRect {
-                            x: left.round() as i32,
-                            y: top.round() as i32,
-                            width: width.max(1.0).round() as i32,
-                            height: height.round() as i32,
-                        });
+                        out = Some((left, top, width, height));
                     }
                     let _ = SafeArrayUnaccessData(sa);
                 }
@@ -235,9 +312,7 @@ fn first_rect_from_text_range(range: &IUIAutomationTextRange) -> Option<ScreenRe
         }
         let _ = SafeArrayDestroy(sa);
         out
-    };
-
-    result
+    }
 }
 
 // Фолбэк для классических Win32-полей (Блокнот, диалоги, WinForms), где UIA TextPattern отсутствует.
