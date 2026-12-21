@@ -29,6 +29,7 @@ export default defineConfig(() => ({
     rollupOptions: {
       input: {
         popup: resolve(__dirname, "index.html"),
+        trigger: resolve(__dirname, "trigger.html"),
         settings: resolve(__dirname, "settings.html"),
       },
     },

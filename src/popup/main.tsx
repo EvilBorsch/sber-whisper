@@ -1,26 +1,109 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { cancelCurrent, getSettings, hidePopup, openSettings, type AsrEvent } from "../shared/api";
+import type { UnlistenFn } from "@tauri-apps/api/event";
+import {
+  applyAppearance,
+  cancelCurrent,
+  getSettings,
+  hidePopup,
+  isTauriRuntime,
+  openSettings,
+  readUrlParam,
+  subscribeAsrEvents,
+  subscribeSettingsUpdated,
+  toggleDictation,
+  type AsrEvent,
+} from "../shared/api";
 import { initialPopupState, reducePopup, type PopupState } from "./state";
+import { Waveform } from "./Waveform";
 import "./popup.css";
 
-const BAR_COUNT = 32;
-const CLOSE_ANIMATION_MS = 180;
-const INSERTED_HIDE_MS = 900;
-const EMPTY_HIDE_MS = 1100;
+const CLOSE_ANIMATION_MS = 165;
+const INSERTED_HIDE_MS = 920;
+const EMPTY_HIDE_MS = 1150;
+
+function formatElapsed(startedAt: number | null, now: number): string {
+  if (startedAt === null) {
+    return "0:00";
+  }
+  const totalSec = Math.max(0, Math.floor((now - startedAt) / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${secs.toString().padStart(2, "0")}`;
+}
+
+function buildDemoState(demo: string | null): PopupState | null {
+  if (!demo) {
+    return null;
+  }
+  const now = Date.now();
+  switch (demo) {
+    case "listening":
+      return {
+        ...initialPopupState,
+        view: "listening",
+        recording: true,
+        recordingStartedAt: now - 4000,
+      };
+    case "loading":
+      return {
+        ...initialPopupState,
+        view: "loading",
+        recording: true,
+        modelLoading: true,
+        loadingStage: "loading",
+      };
+    case "downloading":
+      return {
+        ...initialPopupState,
+        view: "loading",
+        recording: true,
+        modelLoading: true,
+        loadingStage: "downloading",
+      };
+    case "transcribing":
+      return {
+        ...initialPopupState,
+        view: "transcribing",
+        recording: false,
+      };
+    case "inserted":
+      return {
+        ...initialPopupState,
+        view: "inserted",
+      };
+    case "empty":
+      return {
+        ...initialPopupState,
+        view: "empty",
+      };
+    case "error":
+      return {
+        ...initialPopupState,
+        view: "error",
+        message: "Microphone permission is unavailable. Check input device in Settings.",
+      };
+    default:
+      return null;
+  }
+}
 
 function PopupApp() {
-  const [state, setState] = React.useState<PopupState>(initialPopupState);
-  const [levels, setLevels] = React.useState<number[]>(() => Array<number>(BAR_COUNT).fill(0));
-  const [isVisible, setIsVisible] = React.useState(false);
+  const demoMode = !isTauriRuntime() ? readUrlParam("demo") ?? "listening" : null;
+  const demoState = React.useMemo(() => buildDemoState(demoMode), [demoMode]);
+
+  const [state, setState] = React.useState<PopupState>(() => demoState ?? initialPopupState);
+  const [audio, setAudio] = React.useState<{ level: number; bands?: number[] }>({ level: 0 });
+  const [isVisible, setIsVisible] = React.useState(() => demoState !== null);
   const [isClosing, setIsClosing] = React.useState(false);
   const [showKey, setShowKey] = React.useState(0);
-  const visibleRef = React.useRef(false);
+  const [now, setNow] = React.useState(() => Date.now());
+
+  const visibleRef = React.useRef(demoState !== null);
   const hideTimer = React.useRef<number | null>(null);
   const closeTimer = React.useRef<number | null>(null);
   const errorTimeoutSec = React.useRef(10);
-  const stateRef = React.useRef<PopupState>(initialPopupState);
+  const stateRef = React.useRef<PopupState>(state);
   stateRef.current = state;
 
   const cancelPendingHide = React.useCallback(() => {
@@ -59,9 +142,41 @@ function PopupApp() {
     [hideNow],
   );
 
+  // Живой таймер длительности записи тикает только в активном состоянии listening.
+  React.useEffect(() => {
+    if (!isVisible || state.view !== "listening" || state.recordingStartedAt === null) {
+      return;
+    }
+    setNow(Date.now());
+    const id = window.setInterval(() => setNow(Date.now()), 250);
+    return () => window.clearInterval(id);
+  }, [isVisible, state.view, state.recordingStartedAt]);
+
+  // Синтетические речевые полосы для предпросмотра пилюли в браузере (?demo=listening).
+  React.useEffect(() => {
+    if (demoMode !== "listening" || state.view !== "listening") {
+      return;
+    }
+    let t = 0;
+    const id = window.setInterval(() => {
+      t += 0.14;
+      const speechEnvelope = Math.max(0.08, 0.45 + 0.4 * Math.sin(t * 1.1) * Math.cos(t * 0.43));
+      const bands = [
+        Math.min(1, speechEnvelope * (0.85 + 0.15 * Math.sin(t * 2.1))),
+        Math.min(1, speechEnvelope * (0.95 + 0.12 * Math.cos(t * 1.7))),
+        Math.min(1, speechEnvelope * (0.78 + 0.2 * Math.sin(t * 2.7 + 1))),
+        Math.min(1, speechEnvelope * (0.62 + 0.2 * Math.cos(t * 3.1))),
+        Math.min(1, speechEnvelope * (0.42 + 0.18 * Math.sin(t * 3.8))),
+      ];
+      setAudio({ level: speechEnvelope, bands });
+    }, 33);
+    return () => window.clearInterval(id);
+  }, [demoMode, state.view]);
+
   React.useEffect(() => {
     void getSettings().then((settings) => {
       errorTimeoutSec.current = settings.popup_timeout_sec;
+      applyAppearance(settings.appearance);
     });
 
     const show = () => {
@@ -73,61 +188,107 @@ function PopupApp() {
       setIsVisible(true);
     };
 
-    const setup = async () => {
-      const unlisten = await listen<AsrEvent>("asr_event", (event) => {
-        const payload = event.payload;
-
-        if (payload.event === "audio_level") {
-          setLevels((prev) => [...prev.slice(1), payload.level ?? 0]);
+    const handleAsrEvent = (payload: AsrEvent) => {
+      if (payload.event === "audio_level") {
+        if (
+          payload.session_id !== undefined &&
+          stateRef.current.sessionId !== null &&
+          payload.session_id !== stateRef.current.sessionId
+        ) {
           return;
         }
-        if (payload.event === "job_cancelled") {
+        setAudio({ level: payload.level ?? 0, bands: payload.bands });
+        return;
+      }
+
+      const prev = stateRef.current;
+      const next = reducePopup(prev, payload);
+      stateRef.current = next;
+      setState(next);
+
+      if (payload.event === "job_cancelled") {
+        if (
+          payload.session_id === undefined ||
+          prev.sessionId === null ||
+          payload.session_id === prev.sessionId
+        ) {
           hideNow();
-          return;
         }
+        return;
+      }
 
-        const next = reducePopup(stateRef.current, payload);
-        stateRef.current = next;
-        setState(next);
+      // Игнорируем устаревшие события, если редьюсер не принял их для текущей сессии.
+      if (
+        payload.session_id !== undefined &&
+        next.sessionId !== null &&
+        payload.session_id !== next.sessionId
+      ) {
+        return;
+      }
 
-        // Побочные эффекты видимости и таймеров зависят только от пришедшего события.
-        switch (payload.event) {
-          case "dictation_starting":
-          case "recording_started":
-            setLevels(Array<number>(BAR_COUNT).fill(0));
-            show();
-            break;
+      switch (payload.event) {
+        case "dictation_starting":
+        case "recording_started":
+          setAudio({ level: 0 });
+          show();
+          break;
 
-          case "final_transcript":
-            if (next.view === "empty") {
-              scheduleHide(EMPTY_HIDE_MS);
-            }
-            break;
+        case "final_transcript":
+          if (next.view === "empty") {
+            scheduleHide(EMPTY_HIDE_MS);
+          }
+          break;
 
-          case "text_inserted":
-            scheduleHide(INSERTED_HIDE_MS);
-            break;
+        case "text_inserted":
+          scheduleHide(INSERTED_HIDE_MS);
+          break;
 
-          case "error":
-            show();
-            scheduleHide(errorTimeoutSec.current * 1000);
-            break;
+        case "error":
+          show();
+          scheduleHide(errorTimeoutSec.current * 1000);
+          break;
+      }
+    };
+
+    let disposed = false;
+    const unlisteners: UnlistenFn[] = [];
+    const register = (promise: Promise<UnlistenFn>) => {
+      void promise.then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisteners.push(fn);
         }
       });
-
-      return unlisten;
     };
 
-    let current: UnlistenFn | null = null;
-    void setup().then((fn) => {
-      current = fn;
-    });
+    register(subscribeAsrEvents(handleAsrEvent));
+    register(
+      subscribeSettingsUpdated((settings) => {
+        errorTimeoutSec.current = settings.popup_timeout_sec;
+        applyAppearance(settings.appearance);
+      }),
+    );
 
     return () => {
+      disposed = true;
       cancelPendingHide();
-      current?.();
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
     };
   }, [cancelPendingHide, hideNow, scheduleHide]);
+
+  const onStopListening = () => {
+    if (!isTauriRuntime()) {
+      setState((prev) => ({ ...prev, view: "transcribing", recording: false, recordingStartedAt: null }));
+      window.setTimeout(() => {
+        setState((prev) => ({ ...prev, view: "inserted" }));
+      }, 950);
+      return;
+    }
+    void toggleDictation();
+  };
 
   const onClose = () => {
     const { view } = stateRef.current;
@@ -137,47 +298,123 @@ function PopupApp() {
     hideNow();
   };
 
-  const { view, message } = state;
+  const { view, message, loadingStage, recordingStartedAt } = state;
+  const loadingText =
+    loadingStage === "downloading" ? "Downloading GigaAM v4…" : "Loading GigaAM v4…";
+
+  const renderContent = () => {
+    if (view === "listening") {
+      return (
+        <button
+          type="button"
+          className="pill-main"
+          onClick={onStopListening}
+          aria-label="Stop recording and transcribe"
+        >
+          <span className="status-slot" aria-hidden="true">
+            <span className="rec-dot" />
+          </span>
+          <Waveform mode="listening" level={audio.level} bands={audio.bands} active={isVisible} />
+          <span className="elapsed tabular-nums">{formatElapsed(recordingStartedAt, now)}</span>
+        </button>
+      );
+    }
+
+    if (view === "transcribing") {
+      return (
+        <div className="pill-main">
+          <Waveform mode="transcribing" level={0.35} active={isVisible} />
+          <span className="pill-label is-secondary">Transcribing…</span>
+        </div>
+      );
+    }
+
+    if (view === "loading") {
+      return (
+        <div className="pill-main">
+          <span className="status-slot" aria-hidden="true">
+            <svg className="spinner" viewBox="0 0 16 16">
+              <g stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
+                <line x1="8" y1="1.8" x2="8" y2="4.2" opacity="1" />
+                <line x1="12.38" y1="3.62" x2="10.68" y2="5.32" opacity="0.86" />
+                <line x1="14.2" y1="8" x2="11.8" y2="8" opacity="0.72" />
+                <line x1="12.38" y1="12.38" x2="10.68" y2="10.68" opacity="0.58" />
+                <line x1="8" y1="14.2" x2="8" y2="11.8" opacity="0.44" />
+                <line x1="3.62" y1="12.38" x2="5.32" y2="10.68" opacity="0.32" />
+                <line x1="1.8" y1="8" x2="4.2" y2="8" opacity="0.22" />
+                <line x1="3.62" y1="3.62" x2="5.32" y2="5.32" opacity="0.14" />
+              </g>
+            </svg>
+          </span>
+          <span className="pill-label">{loadingText}</span>
+        </div>
+      );
+    }
+
+    if (view === "inserted") {
+      return (
+        <div className="pill-main">
+          <span className="status-slot" aria-hidden="true">
+            <svg className="status-icon is-success" viewBox="0 0 16 16">
+              <path d="M3.2 8.4 L6.6 11.8 L12.9 4.6" />
+            </svg>
+          </span>
+          <span className="pill-label is-success">Inserted</span>
+        </div>
+      );
+    }
+
+    if (view === "empty") {
+      return (
+        <div className="pill-main">
+          <span className="status-slot" aria-hidden="true">
+            <svg className="status-icon is-muted" viewBox="0 0 16 16">
+              <path d="M8 2.5a2.1 2.1 0 0 1 2.1 2.1v2.6" />
+              <path d="M5.9 5.9v1.5a2.1 2.1 0 0 0 3.3 1.7" />
+              <path d="M4.2 7.5a3.8 3.8 0 0 0 6.5 2.7" />
+              <path d="M8 11.4v2.1" />
+              <path d="M2.5 2.5l11 11" />
+            </svg>
+          </span>
+          <span className="pill-label is-secondary">No speech detected</span>
+        </div>
+      );
+    }
+
+    return (
+      <div className="pill-main">
+        <span className="status-slot" aria-hidden="true">
+          <svg className="status-icon is-error" viewBox="0 0 16 16">
+            <circle cx="8" cy="8" r="6" />
+            <path d="M8 5.2v3.3" />
+            <circle cx="8" cy="11.1" r="0.6" fill="currentColor" stroke="none" />
+          </svg>
+        </span>
+        <p className="pill-label is-error">{message}</p>
+      </div>
+    );
+  };
 
   return (
     <main className={`shell ${isVisible ? "is-visible" : "is-hidden"} ${isClosing ? "is-closing" : ""}`}>
       <div className={`pill state-${view}`} key={showKey}>
-        <span className="dot" aria-hidden="true" />
-
-        {view === "error" || view === "empty" || view === "loading" ? (
-          <p className="message">
-            {view === "empty" ? "No speech detected" : view === "loading" ? "Loading model…" : message}
-          </p>
-        ) : view === "inserted" ? (
-          <span className="inserted-label">
-            <svg viewBox="0 0 16 16" aria-hidden="true">
-              <path d="M3 8.5 L6.5 12 L13 4.5" />
-            </svg>
-            Inserted
-          </span>
-        ) : (
-          <div className="bars" aria-hidden="true">
-            {levels.map((level, i) => (
-              <span
-                key={i}
-                style={{
-                  height: `${4 + level * 26}px`,
-                  animationDelay: `${i * 45}ms`,
-                }}
-              />
-            ))}
-          </div>
-        )}
+        {renderContent()}
 
         <div className="actions">
-          <button onClick={() => void openSettings()} aria-label="Open settings">
-            <svg viewBox="0 0 20 20" aria-hidden="true">
-              <path d="M10 4 L11.5 4.4 L12.3 5.7 L13.8 5.8 L15 7 L14.7 8.5 L15.6 9.7 L15 11 L13.6 11.3 L12.7 12.7 L11.2 12.8 L10 14 L8.8 12.8 L7.3 12.7 L6.4 11.3 L5 11 L4.4 9.7 L5.3 8.5 L5 7 L6.2 5.8 L7.7 5.7 L8.5 4.4 Z" />
+          <button
+            type="button"
+            className="action-btn"
+            onClick={() => void openSettings()}
+            aria-label="Open settings"
+          >
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <circle cx="8" cy="8" r="2.2" />
+              <path d="M8 1.9v1.5M8 12.6v1.5M3.7 3.7l1.05 1.05M11.25 11.25l1.05 1.05M1.9 8h1.5M12.6 8h1.5M3.7 12.3l1.05-1.05M11.25 4.75l1.05-1.05" />
             </svg>
           </button>
-          <button onClick={onClose} aria-label="Close">
-            <svg viewBox="0 0 20 20" aria-hidden="true">
-              <path d="M6 6 L14 14 M14 6 L6 14" />
+          <button type="button" className="action-btn" onClick={onClose} aria-label="Cancel">
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
             </svg>
           </button>
         </div>

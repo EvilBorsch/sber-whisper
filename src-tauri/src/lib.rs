@@ -1,15 +1,19 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+mod accessibility;
+mod paste;
+mod sidecar;
 
-use arboard::Clipboard;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex};
+use std::time::Duration;
+
 use chrono::Local;
-use enigo::{Direction, Enigo, Key, Keyboard, Settings as EnigoSettings};
+use sber_whisper_core::{
+    parse_settings_json, validate_settings, AppSettings, DictationMachine, InputTriggerController,
+    MachineEffect, RuntimeStatus,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::menu::{Menu, MenuItem};
@@ -18,95 +22,56 @@ use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewWindow};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as _};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
+use accessibility::{AccessibilityStatus, TriggerStatePayload};
+use sidecar::{
+    cancel_current_command, cleanup_sidecar, ensure_sidecar_running, is_sidecar_running,
+    list_devices_command, send_sidecar_command, sidecar_config_command, start_recording_command,
+    stop_and_transcribe_command, SidecarProcess,
+};
+
 const SETTINGS_FILE_NAME: &str = "app_settings.json";
 const APP_LOG_NAME: &str = "app.log";
 const LOG_ROTATE_SIZE_BYTES: u64 = 2 * 1024 * 1024;
 const TRAY_ICON: tauri::image::Image<'_> = tauri::include_image!("./icons/32x32.png");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct AppSettings {
-    hotkey: String,
-    popup_timeout_sec: u64,
-    model_keepalive_min: u64,
-    auto_launch: bool,
-    language_mode: String,
-    theme: String,
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
 }
 
-impl Default for AppSettings {
-    fn default() -> Self {
-        #[cfg(target_os = "macos")]
-        let default_hotkey = "Cmd+G".to_string();
-        #[cfg(not(target_os = "macos"))]
-        let default_hotkey = "Ctrl+G".to_string();
-
-        Self {
-            hotkey: default_hotkey,
-            popup_timeout_sec: 10,
-            model_keepalive_min: 5,
-            auto_launch: false,
-            language_mode: "ru".to_string(),
-            theme: "siri_aurora".to_string(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct LegacySettings {
-    hotkey: Option<String>,
-    hotkey_windows: Option<String>,
-    hotkey_macos: Option<String>,
-    popup_timeout_sec: Option<u64>,
-    model_keepalive_min: Option<u64>,
-    auto_launch: Option<bool>,
-    language_mode: Option<String>,
-    theme: Option<String>,
-}
-
-struct SidecarProcess {
-    child: Child,
-    stdin: ChildStdin,
-}
-
-struct SharedState {
-    settings: Mutex<AppSettings>,
-    sidecar: Mutex<Option<SidecarProcess>>,
-    recording_started: AtomicBool,
-    shutdown: AtomicBool,
+pub(crate) struct SharedState {
+    pub(crate) settings: Mutex<AppSettings>,
+    pub(crate) sidecar: Mutex<Option<SidecarProcess>>,
+    pub(crate) machine: Mutex<DictationMachine>,
+    pub(crate) trigger_controller: Mutex<InputTriggerController>,
+    pub(crate) device_waiters: Mutex<Vec<mpsc::Sender<Vec<AudioDevice>>>>,
+    pub(crate) clipboard: Mutex<Option<arboard::Clipboard>>,
+    pub(crate) trigger_visible: AtomicBool,
+    pub(crate) accessibility_stop: Mutex<Option<mpsc::Sender<()>>>,
+    pub(crate) accessibility_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    pub(crate) shutdown: AtomicBool,
 }
 
 impl SharedState {
     fn new(settings: AppSettings) -> Self {
+        let mut controller = InputTriggerController::new(std::process::id());
+        controller.update_config(
+            settings.input_trigger_enabled,
+            &settings.input_trigger_ignored_apps,
+        );
         Self {
             settings: Mutex::new(settings),
             sidecar: Mutex::new(None),
-            recording_started: AtomicBool::new(false),
+            machine: Mutex::new(DictationMachine::new()),
+            trigger_controller: Mutex::new(controller),
+            device_waiters: Mutex::new(Vec::new()),
+            clipboard: Mutex::new(None),
+            trigger_visible: AtomicBool::new(false),
+            accessibility_stop: Mutex::new(None),
+            accessibility_thread: Mutex::new(None),
             shutdown: AtomicBool::new(false),
-        }
-    }
-}
-
-fn ensure_log_file(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = logs_dir(app)?;
-    fs::create_dir_all(&dir).map_err(|e| format!("failed to create log dir: {e}"))?;
-
-    let path = dir.join(APP_LOG_NAME);
-    if let Ok(metadata) = fs::metadata(&path) {
-        if metadata.len() > LOG_ROTATE_SIZE_BYTES {
-            let rotated = dir.join("app.log.1");
-            let _ = fs::remove_file(&rotated);
-            fs::rename(&path, rotated).map_err(|e| format!("failed to rotate app log: {e}"))?;
-        }
-    }
-
-    Ok(path)
-}
-
-fn log_line(app: &AppHandle, line: &str) {
-    if let Ok(path) = ensure_log_file(app) {
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-            let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
-            let _ = writeln!(f, "[{ts}] {line}");
         }
     }
 }
@@ -120,10 +85,32 @@ fn app_config_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn logs_dir(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn logs_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app_config_dir(app)?.join("logs");
     fs::create_dir_all(&dir).map_err(|e| format!("failed to create logs dir: {e}"))?;
     Ok(dir)
+}
+
+fn ensure_log_file(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = logs_dir(app)?;
+    let path = dir.join(APP_LOG_NAME);
+    if let Ok(metadata) = fs::metadata(&path) {
+        if metadata.len() > LOG_ROTATE_SIZE_BYTES {
+            let rotated = dir.join("app.log.1");
+            let _ = fs::remove_file(&rotated);
+            fs::rename(&path, rotated).map_err(|e| format!("failed to rotate app log: {e}"))?;
+        }
+    }
+    Ok(path)
+}
+
+pub(crate) fn log_line(app: &AppHandle, line: &str) {
+    if let Ok(path) = ensure_log_file(app) {
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+            let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
+            let _ = writeln!(f, "[{ts}] {line}");
+        }
+    }
 }
 
 fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -131,47 +118,13 @@ fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 fn load_settings_from_disk(app: &AppHandle) -> AppSettings {
-    let path = match settings_path(app) {
-        Ok(p) => p,
-        Err(_) => return AppSettings::default(),
+    let Ok(path) = settings_path(app) else {
+        return AppSettings::default();
     };
-
-    let raw = match fs::read_to_string(path) {
-        Ok(v) => v,
-        Err(_) => return AppSettings::default(),
+    let Ok(raw) = fs::read_to_string(path) else {
+        return AppSettings::default();
     };
-
-    if let Ok(settings) = serde_json::from_str::<AppSettings>(&raw) {
-        return settings;
-    }
-
-    if let Ok(legacy) = serde_json::from_str::<LegacySettings>(&raw) {
-        let mut settings = AppSettings::default();
-        settings.hotkey = legacy
-            .hotkey
-            .or(legacy.hotkey_windows)
-            .or(legacy.hotkey_macos)
-            .unwrap_or(settings.hotkey);
-
-        if let Some(timeout) = legacy.popup_timeout_sec {
-            settings.popup_timeout_sec = timeout;
-        }
-        if let Some(keepalive_min) = legacy.model_keepalive_min {
-            settings.model_keepalive_min = keepalive_min;
-        }
-        if let Some(auto_launch) = legacy.auto_launch {
-            settings.auto_launch = auto_launch;
-        }
-        if let Some(language_mode) = legacy.language_mode {
-            settings.language_mode = language_mode;
-        }
-        if let Some(theme) = legacy.theme {
-            settings.theme = theme;
-        }
-        return settings;
-    }
-
-    AppSettings::default()
+    parse_settings_json(&raw)
 }
 
 fn save_settings_to_disk(app: &AppHandle, settings: &AppSettings) -> Result<(), String> {
@@ -187,18 +140,16 @@ fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<(), String> {
         app.autolaunch()
             .enable()
             .map_err(|e| format!("failed to enable auto-launch: {e}"))?;
-    } else {
-        if let Err(e) = app.autolaunch().disable() {
-            // Некоторые платформы возвращают "not found", если автозапуск уже отключён.
-            let msg = e.to_string();
-            if msg.contains("os error 2") {
-                log_line(
-                    app,
-                    &format!("auto-launch entry already absent, continuing: {msg}"),
-                );
-            } else {
-                return Err(format!("failed to disable auto-launch: {e}"));
-            }
+    } else if let Err(e) = app.autolaunch().disable() {
+        // Некоторые платформы возвращают "not found", если автозапуск уже отключён.
+        let msg = e.to_string();
+        if msg.contains("os error 2") {
+            log_line(
+                app,
+                &format!("auto-launch entry already absent, continuing: {msg}"),
+            );
+        } else {
+            return Err(format!("failed to disable auto-launch: {e}"));
         }
     }
     Ok(())
@@ -222,586 +173,21 @@ fn register_shortcut(app: &AppHandle, hotkey: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn emit_asr_event(app: &AppHandle, payload: &Value) {
-    // Ошибку показываем всегда: пилюля может быть уже скрыта после предыдущей диктовки.
+pub(crate) fn emit_asr_event(app: &AppHandle, payload: &Value) {
     if payload.get("event") == Some(&Value::String("error".to_string())) {
         show_popup(app);
     }
     let _ = app.emit("asr_event", payload.clone());
 }
 
-fn send_paste_keystroke() -> Result<(), String> {
-    // Raw-коды клавиши V не зависят от раскладки клавиатуры (Cmd+V работает и на русской).
-    #[cfg(target_os = "macos")]
-    const V_KEY: Key = Key::Other(9); // kVK_ANSI_V
-    #[cfg(not(target_os = "macos"))]
-    const V_KEY: Key = Key::Other(0x56); // VK_V
-    #[cfg(target_os = "macos")]
-    const MODIFIER: Key = Key::Meta;
-    #[cfg(not(target_os = "macos"))]
-    const MODIFIER: Key = Key::Control;
-
-    let mut enigo =
-        Enigo::new(&EnigoSettings::default()).map_err(|e| format!("enigo init failed: {e}"))?;
-    enigo
-        .key(MODIFIER, Direction::Press)
-        .map_err(|e| format!("modifier press failed: {e}"))?;
-    let result = enigo
-        .key(V_KEY, Direction::Click)
-        .map_err(|e| format!("V key press failed: {e}"));
-    let release = enigo
-        .key(MODIFIER, Direction::Release)
-        .map_err(|e| format!("modifier release failed: {e}"));
-    result.and(release)
-}
-
-// Кладёт текст в буфер обмена и вставляет его в фокусное приложение через Cmd+V/Ctrl+V.
-// Буфер намеренно не восстанавливается: текст в нём остаётся резервной копией диктовки.
-fn insert_transcript(app: &AppHandle, text: &str) {
-    if let Err(e) = Clipboard::new().and_then(|mut cb| cb.set_text(text.to_string())) {
-        log_line(app, &format!("clipboard copy failed: {e}"));
-        emit_asr_event(
-            app,
-            &json!({
-                "event": "error",
-                "message": format!("Clipboard copy failed: {e}")
-            }),
-        );
-        return;
-    }
-
-    // Пауза даёт целевому приложению увидеть обновлённый буфер обмена до вставки.
-    std::thread::sleep(std::time::Duration::from_millis(60));
-
-    match send_paste_keystroke() {
-        Ok(_) => {
-            log_line(app, "transcript inserted at cursor");
-            emit_asr_event(app, &json!({ "event": "text_inserted" }));
-        }
-        Err(e) => {
-            log_line(app, &format!("paste keystroke failed: {e}"));
-            emit_asr_event(
-                app,
-                &json!({
-                    "event": "error",
-                    "message": "Text copied to clipboard. Allow Accessibility access to enable auto-insert."
-                }),
-            );
-        }
-    }
-}
-
-fn find_python_script(app: &AppHandle) -> Result<PathBuf, String> {
-    let mut checked: Vec<PathBuf> = Vec::new();
-    let mut candidates: Vec<PathBuf> = vec![
-        PathBuf::from("python").join("asr_service.py"),
-        PathBuf::from("_up_").join("python").join("asr_service.py"),
-        PathBuf::from("..").join("python").join("asr_service.py"),
-        PathBuf::from("..")
-            .join("_up_")
-            .join("python")
-            .join("asr_service.py"),
-        PathBuf::from("..")
-            .join("..")
-            .join("python")
-            .join("asr_service.py"),
-    ];
-
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("python").join("asr_service.py"));
-        candidates.push(cwd.join("_up_").join("python").join("asr_service.py"));
-        candidates.push(cwd.join("..").join("python").join("asr_service.py"));
-        candidates.push(
-            cwd.join("..")
-                .join("_up_")
-                .join("python")
-                .join("asr_service.py"),
-        );
-    }
-
-    if let Ok(exe_path) = std::env::current_exe() {
-        for base in exe_path.ancestors().take(7) {
-            candidates.push(base.join("python").join("asr_service.py"));
-            candidates.push(base.join("_up_").join("python").join("asr_service.py"));
-            candidates.push(base.join("..").join("python").join("asr_service.py"));
-            candidates.push(
-                base.join("..")
-                    .join("_up_")
-                    .join("python")
-                    .join("asr_service.py"),
-            );
-        }
-    }
-
-    if let Ok(resource_dir) = app.path().resource_dir() {
-        candidates.push(resource_dir.join("python").join("asr_service.py"));
-        candidates.push(
-            resource_dir
-                .join("_up_")
-                .join("python")
-                .join("asr_service.py"),
-        );
-        candidates.push(resource_dir.join("asr_service.py"));
-    }
-
-    for path in candidates {
-        checked.push(path.clone());
-        if path.exists() {
-            return Ok(path);
-        }
-    }
-
-    Err(format!(
-        "python/asr_service.py not found (checked {} paths)",
-        checked.len()
-    ))
-}
-
-fn sidecar_binary_name() -> &'static str {
-    #[cfg(target_os = "windows")]
-    {
-        "sber-whisper-sidecar.exe"
-    }
-    #[cfg(target_os = "macos")]
-    {
-        "sber-whisper-sidecar"
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        "sber-whisper-sidecar"
-    }
-}
-
-fn find_sidecar_binary(app: &AppHandle) -> Result<PathBuf, String> {
-    let binary = sidecar_binary_name();
-    let mut checked: Vec<PathBuf> = Vec::new();
-    let mut candidates: Vec<PathBuf> = vec![
-        PathBuf::from("python")
-            .join("dist")
-            .join("sber-whisper-sidecar")
-            .join(binary),
-        PathBuf::from("_up_")
-            .join("python")
-            .join("dist")
-            .join("sber-whisper-sidecar")
-            .join(binary),
-        PathBuf::from("..")
-            .join("python")
-            .join("dist")
-            .join("sber-whisper-sidecar")
-            .join(binary),
-        PathBuf::from("..")
-            .join("_up_")
-            .join("python")
-            .join("dist")
-            .join("sber-whisper-sidecar")
-            .join(binary),
-        PathBuf::from("..")
-            .join("..")
-            .join("python")
-            .join("dist")
-            .join("sber-whisper-sidecar")
-            .join(binary),
-    ];
-
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(
-            cwd.join("python")
-                .join("dist")
-                .join("sber-whisper-sidecar")
-                .join(binary),
-        );
-        candidates.push(
-            cwd.join("_up_")
-                .join("python")
-                .join("dist")
-                .join("sber-whisper-sidecar")
-                .join(binary),
-        );
-    }
-
-    if let Ok(resource_dir) = app.path().resource_dir() {
-        candidates.push(
-            resource_dir
-                .join("python")
-                .join("dist")
-                .join("sber-whisper-sidecar")
-                .join(binary),
-        );
-        candidates.push(
-            resource_dir
-                .join("_up_")
-                .join("python")
-                .join("dist")
-                .join("sber-whisper-sidecar")
-                .join(binary),
-        );
-        candidates.push(resource_dir.join("sber-whisper-sidecar").join(binary));
-    }
-
-    if let Ok(exe_path) = std::env::current_exe() {
-        for base in exe_path.ancestors().take(7) {
-            candidates.push(
-                base.join("python")
-                    .join("dist")
-                    .join("sber-whisper-sidecar")
-                    .join(binary),
-            );
-            candidates.push(
-                base.join("_up_")
-                    .join("python")
-                    .join("dist")
-                    .join("sber-whisper-sidecar")
-                    .join(binary),
-            );
-            candidates.push(base.join("sber-whisper-sidecar").join(binary));
-        }
-    }
-
-    for path in candidates {
-        checked.push(path.clone());
-        if path.exists() {
-            return Ok(path);
-        }
-    }
-
-    Err(format!(
-        "bundled sidecar binary '{}' not found (checked {} paths)",
-        binary,
-        checked.len()
-    ))
-}
-
-fn allow_script_fallback() -> bool {
-    if cfg!(debug_assertions) {
-        return true;
-    }
-
-    match std::env::var("SBER_WHISPER_ALLOW_SCRIPT_FALLBACK") {
-        Ok(raw) => {
-            let value = raw.trim();
-            value == "1" || value.eq_ignore_ascii_case("true")
-        }
-        Err(_) => false,
-    }
-}
-
-fn spawn_sidecar_command(
-    app: &AppHandle,
-    mut cmd: Command,
-    label: &str,
-) -> Result<SidecarProcess, String> {
-    #[cfg(target_os = "windows")]
-    {
-        // Запрещаем консольному процессу открывать окно терминала.
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn sidecar '{label}': {e}"))?;
-
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "failed to capture sidecar stdin".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "failed to capture sidecar stdout".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "failed to capture sidecar stderr".to_string())?;
-
-    spawn_stdout_reader(app.clone(), stdout);
-    spawn_stderr_reader(app.clone(), stderr);
-
-    log_line(app, &format!("started sidecar with '{label}'"));
-    Ok(SidecarProcess { child, stdin })
-}
-
-fn hide_settings_window_inner(app: &AppHandle) -> Result<(), String> {
-    let settings = settings_window(app)?;
-    settings
-        .hide()
-        .map_err(|e| format!("failed to hide settings: {e}"))?;
-    Ok(())
-}
-
-fn current_hotkey(settings: &AppSettings) -> &str {
-    settings.hotkey.trim()
-}
-
-fn validate_hotkey(settings: &AppSettings) -> Result<(), String> {
-    let hotkey = current_hotkey(settings);
-    if hotkey.is_empty() {
-        return Err("hotkey cannot be empty".to_string());
-    }
-    parse_shortcut(hotkey)?;
-    Ok(())
-}
-
-fn start_sidecar_process(app: &AppHandle) -> Result<SidecarProcess, String> {
-    let logs = logs_dir(app)?;
-    let mut errors: Vec<String> = Vec::new();
-
-    match find_sidecar_binary(app) {
-        Ok(sidecar_bin) => {
-            let mut cmd = Command::new(&sidecar_bin);
-            cmd.env("SBER_WHISPER_LOG_DIR", logs.to_string_lossy().to_string())
-                .env("PYTHONUNBUFFERED", "1")
-                .env("PYTHONIOENCODING", "utf-8")
-                .env("PYTHONUTF8", "1");
-
-            match spawn_sidecar_command(app, cmd, &sidecar_bin.to_string_lossy()) {
-                Ok(proc) => return Ok(proc),
-                Err(e) => errors.push(e),
-            }
-        }
-        Err(e) => {
-            log_line(app, &e);
-            errors.push(e);
-        }
-    }
-
-    if !allow_script_fallback() {
-        return Err(format!(
-            "failed to start bundled ASR sidecar; reinstall app. details: {}",
-            errors.join(" | ")
-        ));
-    }
-
-    log_line(
-        app,
-        "sidecar script fallback enabled; attempting to run python/asr_service.py",
-    );
-    let script = find_python_script(app)?;
-
-    let attempts: Vec<(String, Vec<String>)> = vec![
-        (
-            "python".to_string(),
-            vec![script.to_string_lossy().to_string()],
-        ),
-        (
-            "python3".to_string(),
-            vec![script.to_string_lossy().to_string()],
-        ),
-    ];
-
-    #[cfg(target_os = "windows")]
-    let attempts = {
-        let mut attempts = attempts;
-        attempts.push((
-            "py".to_string(),
-            vec!["-3".to_string(), script.to_string_lossy().to_string()],
-        ));
-        attempts
-    };
-
-    let mut last_err = String::new();
-
-    for (bin, args) in attempts {
-        let mut cmd = Command::new(&bin);
-        cmd.args(args)
-            .env("SBER_WHISPER_LOG_DIR", logs.to_string_lossy().to_string())
-            .env("PYTHONUNBUFFERED", "1")
-            .env("PYTHONIOENCODING", "utf-8")
-            .env("PYTHONUTF8", "1");
-
-        match spawn_sidecar_command(app, cmd, &bin) {
-            Ok(proc) => return Ok(proc),
-            Err(e) => {
-                last_err = e;
-                errors.push(last_err.clone());
-            }
-        }
-    }
-
-    Err(format!(
-        "failed to start sidecar process ({last_err}); details: {}",
-        errors.join(" | ")
-    ))
-}
-
-fn spawn_stdout_reader(app: AppHandle, stdout: ChildStdout) {
-    std::thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        let mut reader = reader;
-        let mut buffer: Vec<u8> = Vec::new();
-
-        loop {
-            buffer.clear();
-            match reader.read_until(b'\n', &mut buffer) {
-                Ok(0) => break,
-                Ok(_) => {
-                    while let Some(last) = buffer.last() {
-                        if *last == b'\n' || *last == b'\r' {
-                            buffer.pop();
-                        } else {
-                            break;
-                        }
-                    }
-                    if buffer.is_empty() {
-                        continue;
-                    }
-
-                    let raw = match String::from_utf8(buffer.clone()) {
-                        Ok(text) => text,
-                        Err(_) => {
-                            log_line(
-                                &app,
-                                "sidecar stdout contained non-UTF8 bytes; decoding lossy",
-                            );
-                            String::from_utf8_lossy(&buffer).into_owned()
-                        }
-                    };
-
-                    match serde_json::from_str::<Value>(&raw) {
-                        Ok(payload) => {
-                            if payload.get("event") == Some(&Value::String("ready".to_string())) {
-                                log_line(&app, "sidecar ready event received");
-                            }
-
-                            emit_asr_event(&app, &payload);
-
-                            if payload.get("event")
-                                == Some(&Value::String("final_transcript".to_string()))
-                            {
-                                if let Some(text) = payload.get("text").and_then(Value::as_str) {
-                                    if !text.is_empty() {
-                                        insert_transcript(&app, text);
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            log_line(&app, &format!("invalid sidecar JSON '{raw}': {e}"));
-                        }
-                    }
-                }
-                Err(e) => {
-                    log_line(&app, &format!("sidecar stdout read error: {e}"));
-                    break;
-                }
-            }
-        }
-
-        let shared = app.state::<SharedState>();
-        shared.recording_started.store(false, Ordering::SeqCst);
-
-        if !shared.shutdown.load(Ordering::SeqCst) {
-            emit_asr_event(
-                &app,
-                &json!({
-                    "event": "error",
-                    "message": "ASR sidecar disconnected. It will restart on next action."
-                }),
-            );
-        }
-    });
-}
-
-fn spawn_stderr_reader(app: AppHandle, stderr: ChildStderr) {
-    std::thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        for raw in reader.lines().map_while(Result::ok) {
-            if !raw.trim().is_empty() {
-                log_line(&app, &format!("sidecar stderr: {raw}"));
-            }
-        }
-    });
-}
-
-fn write_sidecar_command(proc: &mut SidecarProcess, command: &Value) -> Result<(), String> {
-    let line = format!("{}\n", command);
-    proc.stdin
-        .write_all(line.as_bytes())
-        .map_err(|e| format!("failed to write sidecar command: {e}"))?;
-    proc.stdin
-        .flush()
-        .map_err(|e| format!("failed to flush sidecar command: {e}"))?;
-    Ok(())
-}
-
-fn sidecar_config_command(settings: &AppSettings) -> Value {
-    json!({
-        "command": "set_config",
-        "config": {
-            "language_mode": settings.language_mode.clone(),
-            "popup_timeout_sec": settings.popup_timeout_sec,
-            "model_keepalive_min": settings.model_keepalive_min
-        }
-    })
-}
-
-// Запускает sidecar, если он ещё не запущен или упал. Новому процессу сразу отдаёт
-// init и текущие настройки, иначе после перезапуска он жил бы с дефолтным keepalive.
-fn ensure_sidecar_running(app: &AppHandle, shared: &SharedState) -> Result<(), String> {
-    let settings = shared
-        .settings
-        .lock()
-        .map_err(|_| "failed to lock settings mutex".to_string())?
-        .clone();
-    let mut guard = shared
-        .sidecar
-        .lock()
-        .map_err(|_| "failed to lock sidecar mutex".to_string())?;
-
-    let needs_restart = if let Some(proc) = guard.as_mut() {
-        match proc.child.try_wait() {
-            Ok(Some(status)) => {
-                log_line(app, &format!("sidecar exited with status {status}"));
-                true
-            }
-            Ok(None) => false,
-            Err(e) => {
-                log_line(app, &format!("sidecar try_wait failed: {e}"));
-                true
-            }
-        }
-    } else {
-        true
-    };
-
-    if !needs_restart {
-        return Ok(());
-    }
-
-    // Холодный старт процесса с torch занимает секунды: пилюля покажет загрузку,
-    // а sidecar сам сообщит model_loaded, когда будет готов.
-    emit_asr_event(app, &json!({ "event": "model_loading" }));
-    let proc = guard.insert(start_sidecar_process(app)?);
-    write_sidecar_command(proc, &json!({ "command": "init" }))?;
-    write_sidecar_command(proc, &sidecar_config_command(&settings))?;
-
-    Ok(())
-}
-
-fn send_sidecar_command(app: &AppHandle, command: Value) -> Result<(), String> {
-    let shared = app.state::<SharedState>();
-    ensure_sidecar_running(app, &shared)?;
-
-    let mut guard = shared
-        .sidecar
-        .lock()
-        .map_err(|_| "failed to lock sidecar mutex".to_string())?;
-
-    let proc = guard
-        .as_mut()
-        .ok_or_else(|| "sidecar is not available".to_string())?;
-
-    write_sidecar_command(proc, &command)
-}
-
 fn popup_window<R: Runtime>(app: &AppHandle<R>) -> Result<WebviewWindow<R>, String> {
     app.get_webview_window("popup")
         .ok_or_else(|| "popup window not found".to_string())
+}
+
+fn trigger_window<R: Runtime>(app: &AppHandle<R>) -> Result<WebviewWindow<R>, String> {
+    app.get_webview_window("trigger")
+        .ok_or_else(|| "trigger window not found".to_string())
 }
 
 fn settings_window<R: Runtime>(app: &AppHandle<R>) -> Result<WebviewWindow<R>, String> {
@@ -845,9 +231,8 @@ pub fn show_popup(app: &AppHandle) {
             log_line(app, &format!("popup positioning error: {e}"));
         }
 
-        // After suspension WebView2 can keep a hidden page even when its controller
-        // already reports visible. A false -> true transition restores its lifecycle;
-        // repeating show() alone does not. Neither operation requests keyboard focus.
+        // После сна/suspension WebView2 на Windows может держать страницу скрытой даже при visible контроллере.
+        // Сброс false -> true восстанавливает отрисовку без перехвата фокуса.
         #[cfg(target_os = "windows")]
         {
             let webview: &tauri::Webview = popup.as_ref();
@@ -856,12 +241,10 @@ pub fn show_popup(app: &AppHandle) {
             }
         }
 
-        // Окно показывается без фокуса, чтобы вставка ушла в приложение с курсором.
         if let Err(e) = popup.show() {
             log_line(app, &format!("popup show error: {e}"));
         }
-        // On Windows the native window and WebView2 controller have independent
-        // visibility. Showing only the parent can leave the popup transparent.
+
         #[cfg(target_os = "windows")]
         {
             let webview: &tauri::Webview = popup.as_ref();
@@ -887,29 +270,185 @@ pub fn hide_popup_inner(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn send_command_or_emit_error(app: &AppHandle, payload: Value) {
-    if let Err(err) = send_sidecar_command(app, payload) {
-        log_line(app, &format!("sidecar command failed: {err}"));
-        emit_asr_event(app, &json!({ "event": "error", "message": err }));
+pub(crate) fn show_trigger_window(app: &AppHandle, x: i32, y: i32, app_name: &str) {
+    if let Ok(trigger) = trigger_window(app) {
+        let was_visible = trigger.is_visible().unwrap_or(false);
+        #[cfg(target_os = "windows")]
+        let pos = tauri::Position::Physical(tauri::PhysicalPosition::new(x, y));
+        #[cfg(not(target_os = "windows"))]
+        let pos = tauri::Position::Logical(tauri::LogicalPosition::new(x as f64, y as f64));
+        let _ = trigger.set_position(pos);
+
+        if !was_visible {
+            #[cfg(target_os = "windows")]
+            {
+                let webview: &tauri::Webview = trigger.as_ref();
+                let _ = webview.hide();
+            }
+            let _ = trigger.show();
+            #[cfg(target_os = "windows")]
+            {
+                let webview: &tauri::Webview = trigger.as_ref();
+                let _ = webview.show();
+            }
+        }
+
+        app.state::<SharedState>()
+            .trigger_visible
+            .store(true, Ordering::SeqCst);
+
+        accessibility::emit_trigger_state(
+            app,
+            &TriggerStatePayload {
+                visible: true,
+                app_name: app_name.to_string(),
+                x,
+                y,
+            },
+        );
     }
 }
 
-// Хоткей-переключатель: первое нажатие начинает запись, второе останавливает и вставляет текст.
-fn handle_hotkey_toggle(app: &AppHandle) {
-    let shared = app.state::<SharedState>();
-
-    if shared
-        .recording_started
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
-    {
-        show_popup(app);
-        emit_asr_event(app, &json!({ "event": "dictation_starting" }));
-        send_command_or_emit_error(app, json!({ "command": "start_recording" }));
-    } else {
-        shared.recording_started.store(false, Ordering::SeqCst);
-        send_command_or_emit_error(app, json!({ "command": "stop_and_transcribe" }));
+pub(crate) fn hide_trigger_window(app: &AppHandle) {
+    if let Ok(trigger) = trigger_window(app) {
+        #[cfg(target_os = "windows")]
+        {
+            let webview: &tauri::Webview = trigger.as_ref();
+            let _ = webview.hide();
+        }
+        let _ = trigger.hide();
     }
+    app.state::<SharedState>()
+        .trigger_visible
+        .store(false, Ordering::SeqCst);
+    accessibility::emit_trigger_state(
+        app,
+        &TriggerStatePayload {
+            visible: false,
+            app_name: String::new(),
+            x: 0,
+            y: 0,
+        },
+    );
+}
+
+fn execute_effects(app: &AppHandle, effects: Vec<MachineEffect>) {
+    let input_device = {
+        let shared = app.state::<SharedState>();
+        let device = shared
+            .settings
+            .lock()
+            .ok()
+            .and_then(|s| s.input_device.clone());
+        device
+    };
+
+    for effect in effects {
+        match effect {
+            MachineEffect::ShowPopup => show_popup(app),
+            MachineEffect::HideTrigger => hide_trigger_window(app),
+            MachineEffect::EmitAsrEvent(payload) => emit_asr_event(app, &payload),
+            MachineEffect::SendStartRecording { session_id } => {
+                let cmd = start_recording_command(session_id, input_device.as_deref());
+                send_command_with_recovery(app, Some(session_id), cmd);
+            }
+            MachineEffect::SendStopAndTranscribe { session_id } => {
+                send_command_with_recovery(
+                    app,
+                    Some(session_id),
+                    stop_and_transcribe_command(session_id),
+                );
+            }
+            MachineEffect::SendCancel { session_id } => {
+                let shared = app.state::<SharedState>();
+                if is_sidecar_running(&shared) {
+                    if let Err(err) = send_sidecar_command(app, cancel_current_command(session_id))
+                    {
+                        // Не сбрасываем стейт-машину, чтобы не сломать следующую SendStartRecording.
+                        log_line(app, &format!("sidecar cancel command failed: {err}"));
+                    }
+                }
+            }
+            MachineEffect::InsertTranscript { session_id, text } => {
+                let app_handle = app.clone();
+                std::thread::spawn(move || {
+                    paste::insert_transcript(&app_handle, session_id, &text);
+                });
+            }
+        }
+    }
+}
+
+fn send_command_with_recovery(app: &AppHandle, session_id: Option<u64>, payload: Value) {
+    if let Err(err) = send_sidecar_command(app, payload) {
+        log_line(app, &format!("sidecar command failed: {err}"));
+        let effects = {
+            let shared = app.state::<SharedState>();
+            let next = match shared.machine.lock() {
+                Ok(mut m) => m.on_command_failed(session_id, err),
+                Err(_) => vec![MachineEffect::EmitAsrEvent(json!({
+                    "event": "error",
+                    "message": err,
+                }))],
+            };
+            next
+        };
+        execute_effects(app, effects);
+    }
+}
+
+pub(crate) fn handle_sidecar_event(app: &AppHandle, payload: Value) {
+    if payload.get("event").and_then(Value::as_str) == Some("devices_list") {
+        let devices = payload
+            .get("devices")
+            .and_then(|v| serde_json::from_value::<Vec<AudioDevice>>(v.clone()).ok())
+            .unwrap_or_default();
+        let waiters = {
+            let shared = app.state::<SharedState>();
+            let taken = match shared.device_waiters.lock() {
+                Ok(mut guard) => std::mem::take(&mut *guard),
+                Err(_) => Vec::new(),
+            };
+            taken
+        };
+        for tx in waiters {
+            let _ = tx.send(devices.clone());
+        }
+    }
+
+    let effects = {
+        let shared = app.state::<SharedState>();
+        let next = match shared.machine.lock() {
+            Ok(mut m) => m.on_sidecar_event(&payload),
+            Err(_) => vec![MachineEffect::EmitAsrEvent(payload)],
+        };
+        next
+    };
+    execute_effects(app, effects);
+}
+
+pub(crate) fn handle_sidecar_disconnected(app: &AppHandle) {
+    let effects = {
+        let shared = app.state::<SharedState>();
+        let next = match shared.machine.lock() {
+            Ok(mut m) => m.on_sidecar_disconnected(),
+            Err(_) => Vec::new(),
+        };
+        next
+    };
+    execute_effects(app, effects);
+}
+
+fn handle_hotkey_toggle(app: &AppHandle) {
+    let effects = {
+        let shared = app.state::<SharedState>();
+        let next = match shared.machine.lock() {
+            Ok(mut m) => m.on_toggle(),
+            Err(_) => Vec::new(),
+        };
+        next
+    };
+    execute_effects(app, effects);
 }
 
 #[tauri::command]
@@ -924,20 +463,37 @@ fn get_settings(app: AppHandle) -> Result<AppSettings, String> {
 
 #[tauri::command]
 fn save_settings(app: AppHandle, settings: AppSettings) -> Result<AppSettings, String> {
-    if settings.popup_timeout_sec == 0 || settings.popup_timeout_sec > 120 {
-        return Err("popup timeout must be between 1 and 120 seconds".to_string());
-    }
-    if settings.model_keepalive_min == 0 || settings.model_keepalive_min > 240 {
-        return Err("model keepalive must be between 1 and 240 minutes".to_string());
-    }
-
-    validate_hotkey(&settings)?;
-
-    save_settings_to_disk(&app, &settings)?;
-    register_shortcut(&app, current_hotkey(&settings))?;
-    apply_autostart(&app, settings.auto_launch)?;
+    validate_settings(&settings)?;
+    parse_shortcut(settings.hotkey.trim())?;
 
     let shared = app.state::<SharedState>();
+    let prev_hotkey = shared
+        .settings
+        .lock()
+        .map_err(|_| "failed to lock settings mutex".to_string())?
+        .hotkey
+        .clone();
+
+    if let Err(err) = register_shortcut(&app, settings.hotkey.trim()) {
+        if let Err(restore_err) = register_shortcut(&app, prev_hotkey.trim()) {
+            log_line(
+                &app,
+                &format!("failed to restore previous shortcut '{prev_hotkey}': {restore_err}"),
+            );
+        }
+        return Err(err);
+    }
+
+    if let Err(err) = apply_autostart(&app, settings.auto_launch) {
+        let _ = register_shortcut(&app, prev_hotkey.trim());
+        return Err(err);
+    }
+
+    if let Err(err) = save_settings_to_disk(&app, &settings) {
+        let _ = register_shortcut(&app, prev_hotkey.trim());
+        return Err(err);
+    }
+
     {
         let mut guard = shared
             .settings
@@ -945,8 +501,18 @@ fn save_settings(app: AppHandle, settings: AppSettings) -> Result<AppSettings, S
             .map_err(|_| "failed to lock settings mutex".to_string())?;
         *guard = settings.clone();
     }
+    if let Ok(mut ctrl) = shared.trigger_controller.lock() {
+        ctrl.update_config(
+            settings.input_trigger_enabled,
+            &settings.input_trigger_ignored_apps,
+        );
+    }
+    if !settings.input_trigger_enabled {
+        hide_trigger_window(&app);
+    }
 
-    send_command_or_emit_error(&app, sidecar_config_command(&settings));
+    let _ = app.emit("settings_updated", settings.clone());
+    send_command_with_recovery(&app, None, sidecar_config_command(&settings));
 
     log_line(&app, "settings updated");
     Ok(settings)
@@ -971,14 +537,96 @@ fn open_settings_window(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn hide_settings_window(app: AppHandle) -> Result<(), String> {
-    hide_settings_window_inner(&app)
+    let settings = settings_window(&app)?;
+    settings
+        .hide()
+        .map_err(|e| format!("failed to hide settings: {e}"))?;
+    Ok(())
 }
 
 #[tauri::command]
 fn cancel_current(app: AppHandle) {
+    let effects = {
+        let shared = app.state::<SharedState>();
+        let next = match shared.machine.lock() {
+            Ok(mut m) => m.on_cancel(),
+            Err(_) => Vec::new(),
+        };
+        next
+    };
+    execute_effects(&app, effects);
+}
+
+#[tauri::command]
+fn toggle_dictation(app: AppHandle) {
+    handle_hotkey_toggle(&app);
+}
+
+#[tauri::command]
+fn start_dictation_from_trigger(app: AppHandle) {
+    let effects = {
+        let shared = app.state::<SharedState>();
+        let next = match shared.machine.lock() {
+            Ok(mut m) => m.on_start_from_trigger(),
+            Err(_) => Vec::new(),
+        };
+        next
+    };
+    execute_effects(&app, effects);
+}
+
+#[tauri::command]
+fn dismiss_input_trigger(app: AppHandle) {
     let shared = app.state::<SharedState>();
-    shared.recording_started.store(false, Ordering::SeqCst);
-    send_command_or_emit_error(&app, json!({ "command": "cancel_current" }));
+    if let Ok(mut ctrl) = shared.trigger_controller.lock() {
+        ctrl.dismiss_current();
+    }
+    hide_trigger_window(&app);
+}
+
+#[tauri::command]
+async fn list_audio_devices(app: AppHandle) -> Result<Vec<AudioDevice>, String> {
+    let (tx, rx) = mpsc::channel();
+    {
+        let shared = app.state::<SharedState>();
+        if let Ok(mut waiters) = shared.device_waiters.lock() {
+            waiters.push(tx);
+        };
+    }
+
+    send_sidecar_command(&app, list_devices_command())?;
+
+    // Ждём ответ devices_list от sidecar на пуле блокирующих потоков, не блокируя UI.
+    let devices = tauri::async_runtime::spawn_blocking(move || {
+        rx.recv_timeout(Duration::from_secs(3)).unwrap_or_default()
+    })
+    .await
+    .map_err(|e| format!("failed to await audio devices: {e}"))?;
+
+    Ok(devices)
+}
+
+#[tauri::command]
+async fn get_accessibility_status() -> Result<AccessibilityStatus, String> {
+    tauri::async_runtime::spawn_blocking(accessibility::check_accessibility_status)
+        .await
+        .map_err(|e| format!("failed to check accessibility status: {e}"))
+}
+
+#[tauri::command]
+fn open_accessibility_settings() -> Result<(), String> {
+    accessibility::open_accessibility_settings()
+}
+
+#[tauri::command]
+fn get_runtime_status(app: AppHandle) -> RuntimeStatus {
+    let shared = app.state::<SharedState>();
+    let running = is_sidecar_running(&shared);
+    shared
+        .machine
+        .lock()
+        .map(|m| m.runtime_status(running))
+        .unwrap_or_else(|_| DictationMachine::new().runtime_status(running))
 }
 
 fn init_sidecar(app: &AppHandle) {
@@ -1026,6 +674,13 @@ fn setup_windows(app: &AppHandle) {
     }
     if let Ok(popup) = popup_window(app) {
         let _ = popup.set_always_on_top(true);
+        accessibility::configure_non_activating_window(&popup);
+    }
+
+    if let Ok(trigger) = trigger_window(app) {
+        let _ = trigger.hide();
+        let _ = trigger.set_always_on_top(true);
+        accessibility::configure_non_activating_window(&trigger);
     }
 
     if let Ok(settings) = settings_window(app) {
@@ -1039,7 +694,7 @@ fn setup_app(app: &AppHandle) -> Result<(), String> {
     let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
     let settings = load_settings_from_disk(app);
-    save_settings_to_disk(app, &settings)?;
+    let _ = save_settings_to_disk(app, &settings);
 
     let shared = app.state::<SharedState>();
     {
@@ -1049,40 +704,35 @@ fn setup_app(app: &AppHandle) -> Result<(), String> {
             .map_err(|_| "failed to lock settings mutex".to_string())?;
         *guard = settings.clone();
     }
-    shared.recording_started.store(false, Ordering::SeqCst);
-    shared.shutdown.store(false, Ordering::SeqCst);
+    if let Ok(mut ctrl) = shared.trigger_controller.lock() {
+        ctrl.update_config(
+            settings.input_trigger_enabled,
+            &settings.input_trigger_ignored_apps,
+        );
+    }
 
     setup_windows(app);
     build_tray(app)?;
-    validate_hotkey(&settings)?;
-    register_shortcut(app, current_hotkey(&settings))?;
-    apply_autostart(app, settings.auto_launch)?;
+    validate_settings(&settings)?;
+    if let Err(e) = register_shortcut(app, settings.hotkey.trim()) {
+        log_line(app, &format!("shortcut registration failed at setup: {e}"));
+        emit_asr_event(
+            app,
+            &json!({
+                "event": "error",
+                "message": format!("Failed to register global hotkey '{}': {e}", settings.hotkey),
+            }),
+        );
+    }
+    if let Err(e) = apply_autostart(app, settings.auto_launch) {
+        log_line(app, &format!("auto-launch setup failed at setup: {e}"));
+    }
 
     init_sidecar(app);
+    accessibility::start_monitor(app.clone());
     log_line(app, "application setup complete");
 
     Ok(())
-}
-
-fn cleanup_sidecar(app: &AppHandle) {
-    let proc_to_stop: Option<SidecarProcess> = {
-        let shared = app.state::<SharedState>();
-        shared.shutdown.store(true, Ordering::SeqCst);
-        let taken = match shared.sidecar.lock() {
-            Ok(mut guard) => guard.take(),
-            Err(_) => None,
-        };
-        taken
-    };
-
-    if let Some(mut proc) = proc_to_stop {
-        let _ = proc
-            .stdin
-            .write_all(format!("{}\n", json!({ "command": "shutdown" })).as_bytes());
-        let _ = proc.stdin.flush();
-        let _ = proc.child.kill();
-        let _ = proc.child.wait();
-    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1117,19 +767,26 @@ pub fn run() {
             open_settings_window,
             hide_settings_window,
             cancel_current,
+            toggle_dictation,
+            start_dictation_from_trigger,
+            dismiss_input_trigger,
+            list_audio_devices,
+            get_accessibility_status,
+            open_accessibility_settings,
+            get_runtime_status,
         ])
         .on_window_event(|window, event| {
-            if window.label() == "popup" {
+            if matches!(window.label(), "popup" | "trigger" | "settings") {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
                     let _ = window.hide();
-                }
-            }
-
-            if window.label() == "settings" {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
+                    if window.label() == "trigger" {
+                        window
+                            .app_handle()
+                            .state::<SharedState>()
+                            .trigger_visible
+                            .store(false, Ordering::SeqCst);
+                    }
                 }
             }
         })
@@ -1138,13 +795,15 @@ pub fn run() {
         .run(|app, event| {
             if let tauri::RunEvent::ExitRequested { .. } = event {
                 cleanup_sidecar(app);
+                accessibility::cleanup_accessibility(app);
             }
         });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_shortcut, AppSettings};
+    use super::parse_shortcut;
+    use sber_whisper_core::AppSettings;
 
     #[test]
     fn settings_default_timeout_is_ten() {

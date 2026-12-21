@@ -18,7 +18,7 @@ if (!$resolvedOutDir.StartsWith($resolvedOutRoot, [System.StringComparison]::Ord
   throw "Portable output must stay inside $outRoot"
 }
 
-foreach ($required in @($exe, (Join-Path $sidecar "sber-whisper-sidecar.exe"), (Join-Path $sidecar "ffmpeg.exe"))) {
+foreach ($required in @($exe, (Join-Path $sidecar "sber-whisper-sidecar.exe"))) {
   if (!(Test-Path $required)) { throw "Missing build output: $required" }
 }
 

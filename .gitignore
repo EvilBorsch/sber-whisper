@@ -32,3 +32,8 @@ dist-ssr
 
 # Tauri generated
 src-tauri/gen/schemas/
+src-tauri/core/target/
+
+# Impeccable local review captures
+.impeccable/review/
+.impeccable/shots/

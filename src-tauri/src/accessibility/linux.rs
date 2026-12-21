@@ -1,0 +1,266 @@
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use sber_whisper_core::{FocusedInput, ScreenRect};
+use serde::Deserialize;
+use tauri::WebviewWindow;
+
+use super::{AccessibilityStatus, FocusSample};
+
+const HELPER_RESTART_COOLDOWN: Duration = Duration::from_secs(5);
+
+// Небольшой AT-SPI2 helper на Python позволяет не требовать C-заголовки libatspi при сборке.
+const ATSPI_HELPER_SCRIPT: &str = r#"
+import json, sys
+try:
+    import gi
+    gi.require_version('Atspi', '2.0')
+    from gi.repository import Atspi
+except Exception:
+    sys.exit(1)
+
+def emit_focus(acc):
+    try:
+        if acc is None:
+            print('null', flush=True)
+            return
+        states = acc.get_state_set()
+        editable = states.contains(Atspi.StateType.EDITABLE)
+        role = acc.get_role()
+        is_password = role == Atspi.Role.PASSWORD_TEXT
+        comp = acc.get_component_iface()
+        if comp is None:
+            print('null', flush=True)
+            return
+        ext = comp.get_extents(Atspi.CoordType.SCREEN)
+        app = acc.get_application()
+        app_name = app.get_name() if app else ''
+        pid = acc.get_process_id() if hasattr(acc, 'get_process_id') else 0
+        payload = {
+            'x': int(ext.x),
+            'y': int(ext.y),
+            'width': int(ext.width),
+            'height': int(ext.height),
+            'app_name': str(app_name or ''),
+            'pid': max(0, int(pid or 0)),
+            'is_editable': bool(editable),
+            'is_password': bool(is_password),
+        }
+        print(json.dumps(payload), flush=True)
+    except Exception:
+        print('null', flush=True)
+
+def on_focus(ev):
+    if ev.detail1 == 1:
+        emit_focus(ev.source)
+    else:
+        print('null', flush=True)
+
+def on_deactivate(_ev):
+    print('null', flush=True)
+
+focus_listener = Atspi.EventListener.new(on_focus)
+focus_listener.register('object:state-changed:focused')
+deactivate_listener = Atspi.EventListener.new(on_deactivate)
+deactivate_listener.register('window:deactivate')
+Atspi.event_main()
+"#;
+
+#[derive(Deserialize)]
+struct LinuxFocusPayload {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    app_name: String,
+    pid: u32,
+    is_editable: bool,
+    is_password: bool,
+}
+
+fn check_atspi_bus() -> bool {
+    let gsettings_ok = Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "toolkit-accessibility"])
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+        .unwrap_or(false);
+
+    if gsettings_ok {
+        return true;
+    }
+
+    Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.a11y.Bus",
+            "--object-path",
+            "/org/a11y/bus",
+            "--method",
+            "org.a11y.Status.IsEnabled",
+        ])
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("true"))
+        .unwrap_or(false)
+}
+
+fn has_python_atspi() -> bool {
+    Command::new("python3")
+        .args([
+            "-c",
+            "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi",
+        ])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+pub fn check_accessibility_status() -> AccessibilityStatus {
+    let bus_ready = check_atspi_bus();
+    let py_ready = has_python_atspi();
+    let granted = bus_ready && py_ready;
+
+    let detail = if granted {
+        "Linux AT-SPI2 accessibility monitor is active.".to_string()
+    } else if !bus_ready {
+        "Enable Desktop Accessibility (AT-SPI2) in your desktop environment settings.".to_string()
+    } else {
+        "Install python3-gi and gir1.2-atspi-2.0 to enable focused input detection on Linux."
+            .to_string()
+    };
+
+    AccessibilityStatus {
+        granted,
+        can_request: false,
+        platform: "linux".to_string(),
+        detail,
+    }
+}
+
+pub fn open_accessibility_settings() -> Result<(), String> {
+    let candidates: &[(&str, &[&str])] = &[
+        ("gnome-control-center", &["universal-access"]),
+        ("systemsettings", &["kcm_access"]),
+        ("systemsettings5", &["kcm_access"]),
+    ];
+
+    for (cmd, args) in candidates {
+        if Command::new(cmd).args(*args).spawn().is_ok() {
+            return Ok(());
+        }
+    }
+
+    Err("Could not open Linux accessibility settings automatically. Enable AT-SPI2 in your desktop settings.".to_string())
+}
+
+pub fn configure_non_activating_window(_window: &WebviewWindow) {}
+
+pub struct FocusPoller {
+    latest: Arc<Mutex<Option<FocusSample>>>,
+    child: Option<Child>,
+    last_spawn_attempt: Option<Instant>,
+}
+
+impl FocusPoller {
+    pub fn new() -> Self {
+        Self {
+            latest: Arc::new(Mutex::new(None)),
+            child: None,
+            last_spawn_attempt: None,
+        }
+    }
+
+    fn ensure_helper(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(None) => return,
+                Ok(Some(_)) | Err(_) => {
+                    self.child = None;
+                    if let Ok(mut guard) = self.latest.lock() {
+                        *guard = None;
+                    }
+                }
+            }
+        }
+
+        if self
+            .last_spawn_attempt
+            .is_some_and(|t| t.elapsed() < HELPER_RESTART_COOLDOWN)
+        {
+            return;
+        }
+        self.last_spawn_attempt = Some(Instant::now());
+
+        let Ok(mut child) = Command::new("python3")
+            .args(["-u", "-c", ATSPI_HELPER_SCRIPT])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        };
+
+        let latest = Arc::clone(&self.latest);
+        thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                let next = if trimmed.is_empty() || trimmed == "null" {
+                    None
+                } else {
+                    serde_json::from_str::<LinuxFocusPayload>(trimmed)
+                        .ok()
+                        .map(|p| FocusSample {
+                            input: FocusedInput {
+                                rect: ScreenRect {
+                                    x: p.x,
+                                    y: p.y,
+                                    width: p.width,
+                                    height: p.height,
+                                },
+                                app_name: p.app_name,
+                                pid: p.pid,
+                                is_editable: p.is_editable,
+                                is_password: p.is_password,
+                            },
+                            monitor: None,
+                            scale: 1.0,
+                        })
+                };
+                if let Ok(mut guard) = latest.lock() {
+                    *guard = next;
+                }
+            }
+            if let Ok(mut guard) = latest.lock() {
+                *guard = None;
+            }
+        });
+
+        self.child = Some(child);
+    }
+
+    pub(crate) fn query(&mut self) -> Option<FocusSample> {
+        self.ensure_helper();
+        self.latest.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+impl Drop for FocusPoller {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}

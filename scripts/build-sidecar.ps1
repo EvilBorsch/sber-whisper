@@ -1,5 +1,5 @@
-param(
-  [ValidateSet("windows", "macos")]
+﻿param(
+  [ValidateSet("windows", "macos", "linux")]
   [string]$Platform = "windows"
 )
 
@@ -14,7 +14,7 @@ $scriptPath = Join-Path $repo "python\asr_service.py"
 
 if (!(Test-Path $scriptPath)) { throw "Missing sidecar source: $scriptPath" }
 
-# Check the absolute targets before recursively clearing generated files.
+# Проверяем абсолютные пути перед рекурсивной очисткой каталогов сборки.
 $pythonRoot = [System.IO.Path]::GetFullPath((Join-Path $repo "python")) + [System.IO.Path]::DirectorySeparatorChar
 foreach ($target in @($distDir, $buildDir)) {
   if (![System.IO.Path]::GetFullPath($target).StartsWith($pythonRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -36,22 +36,14 @@ $requirementsName = if ($Platform -eq "windows") { "requirements-windows.txt" } 
 & $py -m pip install -r (Join-Path $repo "python\$requirementsName") pyinstaller
 if ($LASTEXITCODE -ne 0) { throw "Failed to install sidecar dependencies" }
 
-if ($Platform -eq "windows") {
-  & $py -c "import torch, torchaudio; assert torch.__version__ == '2.8.0+cpu' and torchaudio.__version__ == '2.8.0+cpu' and torch.version.cuda is None, 'Windows requires CPU-only PyTorch'"
-  if ($LASTEXITCODE -ne 0) { throw "CPU-only dependency verification failed" }
-}
-
-# Resolve ffmpeg before packaging: GigaAM needs it for the first dictation.
-$ffmpeg = $null
-if ($Platform -eq "windows") {
-  $ffmpeg = & (Join-Path $PSScriptRoot "ensure-ffmpeg.ps1")
-}
+& $py -c "import onnx_asr, onnxruntime, sounddevice, numpy; print('onnx-asr:', onnx_asr.__version__, 'ort:', onnxruntime.__version__)"
+if ($LASTEXITCODE -ne 0) { throw "ONNX ASR dependency verification failed" }
 
 if (Test-Path $distDir) { Remove-Item -LiteralPath $distDir -Recurse -Force }
 if (Test-Path $buildDir) { Remove-Item -LiteralPath $buildDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $distRoot | Out-Null
 
-# A directory bundle starts without extracting torch on every process launch.
+# Режим onedir исключает распаковку библиотек ONNX Runtime при каждом запуске сайдкара.
 $cmd = @(
   "-m", "PyInstaller",
   "--noconfirm", "--clean", "--onedir",
@@ -59,7 +51,9 @@ $cmd = @(
   "--distpath", $distRoot,
   "--workpath", $buildDir,
   "--specpath", $buildDir,
-  "--collect-all", "gigaam",
+  "--collect-all", "onnx_asr",
+  "--collect-all", "onnxruntime",
+  "--collect-all", "huggingface_hub",
   "--collect-data", "sounddevice",
   "--collect-binaries", "sounddevice",
   "--collect-data", "soundfile",
@@ -73,8 +67,4 @@ $binName = if ($Platform -eq "windows") { "sber-whisper-sidecar.exe" } else { "s
 $binPath = Join-Path $distDir $binName
 if (!(Test-Path $binPath)) { throw "Sidecar binary was not created: $binPath" }
 
-if ($ffmpeg) {
-  Copy-Item -LiteralPath $ffmpeg -Destination (Join-Path $distDir "ffmpeg.exe") -Force
-  Write-Output "Bundled ffmpeg: $ffmpeg"
-}
-Write-Output "Built sidecar: $binPath (CPU)"
+Write-Output "Built sidecar: $binPath (GigaAM-v4 ONNX)"

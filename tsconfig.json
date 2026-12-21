@@ -16,6 +16,6 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src/popup", "src/settings", "src/shared", "src/vite-env.d.ts"],
+  "include": ["src/popup", "src/trigger", "src/settings", "src/shared", "src/vite-env.d.ts"],
   "references": [{ "path": "./tsconfig.node.json" }]
 }

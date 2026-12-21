@@ -1,14 +1,14 @@
 // Test-only Windows harness: production popup visibility + real bundled frontend.
 #[cfg(target_os = "windows")]
 mod windows {
-    use serde_json::{json, Value};
+    use sber_whisper_core::AppSettings;
+    use serde_json::Value;
     use std::io::{self, BufRead};
     use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
     #[tauri::command]
     fn get_settings() -> Value {
-        json!({"hotkey":"Ctrl+G","popup_timeout_sec":10,"model_keepalive_min":5,
-            "auto_launch":false,"language_mode":"ru","theme":"siri_aurora"})
+        serde_json::to_value(AppSettings::default()).expect("serialize default settings")
     }
 
     #[tauri::command]
@@ -18,6 +18,9 @@ mod windows {
 
     #[tauri::command]
     fn cancel_current() {}
+
+    #[tauri::command]
+    fn toggle_dictation() {}
 
     #[tauri::command]
     fn open_settings_window() {}
@@ -31,6 +34,7 @@ mod windows {
                 get_settings,
                 hide_popup,
                 cancel_current,
+                toggle_dictation,
                 open_settings_window
             ])
             .setup(|app| {
@@ -50,7 +54,7 @@ mod windows {
                     .transparent(true)
                     .always_on_top(true)
                     .skip_taskbar(true)
-                    .inner_size(400.0, 84.0)
+                    .inner_size(440.0, 92.0)
                     .build()?;
                 sber_whisper_lib::hide_popup_inner(app.handle())?;
                 let app = app.handle().clone();

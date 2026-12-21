@@ -1,12 +1,4 @@
-gigaam @ https://github.com/salute-developers/GigaAM/archive/7447938d791c4f3e643386ee22c33777004293a5.tar.gz
-hydra-core==1.3.*
-omegaconf==2.3.*
-numpy==2.*
-onnx==1.19.*
-onnxruntime==1.23.*
-sentencepiece
-torch==2.5.1; sys_platform != "win32"
-torchaudio==2.5.1; sys_platform != "win32"
-tqdm
+onnx-asr[cpu,hub]>=0.13.0
+numpy>=2.0
 sounddevice>=0.4.6
 soundfile>=0.12.1

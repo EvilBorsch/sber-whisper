@@ -1,6 +1,6 @@
 [package]
 name = "sber-whisper"
-version = "0.3.3"
+version = "0.4.0"
 default-run = "sber-whisper"
 description = "Sber Whisper desktop voice-to-text app"
 authors = ["pingv"]
@@ -14,6 +14,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+sber-whisper-core = { path = "core" }
 tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
 tauri-plugin-opener = "2"
 tauri-plugin-autostart = "2"
@@ -24,3 +25,15 @@ serde_json = "1"
 arboard = "3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 enigo = "0.6"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

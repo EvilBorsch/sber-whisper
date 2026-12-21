@@ -1,0 +1,301 @@
+:root {
+  color-scheme: light dark;
+
+  /* Типографика и шкала */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
+    "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  --text-xs: 0.72rem;
+  --text-sm: 0.8125rem;
+  --text-base: 0.875rem;
+  --text-md: 0.9375rem;
+  --text-lg: 1.0625rem;
+
+  /* Кривые и тайминги пружинной анимации */
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --duration-fast: 150ms;
+  --duration-base: 200ms;
+  --duration-panel: 240ms;
+
+  /* Радиусы */
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-pill: 999px;
+
+  /* Apple Light — базовые цвета по умолчанию */
+  --canvas: #f5f5f7;
+  --surface: #ffffff;
+  --surface-elevated: #ffffff;
+  --surface-subtle: rgba(118, 118, 128, 0.12);
+  --surface-hover: rgba(0, 0, 0, 0.04);
+  --surface-active: rgba(0, 0, 0, 0.075);
+  --separator: rgba(60, 60, 67, 0.14);
+  --separator-strong: rgba(60, 60, 67, 0.22);
+
+  --text-primary: #1d1d1f;
+  --text-secondary: #59595e;
+  --text-tertiary: #6e6e73;
+  --text-on-accent: #ffffff;
+
+  --accent: #007aff;
+  --accent-hover: #0066d6;
+  --accent-fill: #0066d6;
+  --accent-fill-hover: #0056b8;
+  --accent-text: #005ec4;
+  --accent-soft: rgba(0, 122, 255, 0.12);
+
+  --semantic-recording: #ff3b30;
+  --semantic-success: #34c759;
+  --semantic-success-text: #1c7c36;
+  --semantic-warning: #ff9500;
+  --semantic-warning-text: #9a5700;
+  --semantic-error: #ff3b30;
+  --semantic-error-text: #c91d14;
+
+  /* Liquid Glass (Светлая тема) */
+  --glass-bg: rgba(248, 248, 252, 0.84);
+  --glass-bg-hover: rgba(252, 252, 255, 0.92);
+  --glass-border: rgba(0, 0, 0, 0.09);
+  --glass-specular: inset 0 0.5px 0 rgba(255, 255, 255, 0.9);
+  --glass-shadow:
+    0 12px 30px -6px rgba(0, 0, 0, 0.18),
+    0 3px 10px -2px rgba(0, 0, 0, 0.09);
+  --glass-trigger-shadow:
+    0 6px 16px -3px rgba(0, 0, 0, 0.18),
+    0 2px 5px -1px rgba(0, 0, 0, 0.08);
+  --glass-text: #1d1d1f;
+  --glass-text-secondary: #58585e;
+  --glass-control-bg: rgba(0, 0, 0, 0.06);
+  --glass-control-hover: rgba(0, 0, 0, 0.12);
+  --glass-bar: #1d1d1f;
+  --glass-bar-muted: rgba(29, 29, 31, 0.34);
+
+  /* Сегментный переключатель и тумблеры */
+  --segment-track: rgba(118, 118, 128, 0.14);
+  --segment-thumb: #ffffff;
+  --segment-thumb-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.14),
+    0 0.5px 1px rgba(0, 0, 0, 0.08);
+  --switch-track: rgba(120, 120, 128, 0.24);
+  --switch-thumb: #ffffff;
+  --switch-thumb-shadow:
+    0 2px 5px rgba(0, 0, 0, 0.22),
+    0 0.5px 1px rgba(0, 0, 0, 0.12);
+  --input-bg: #ffffff;
+  --input-border: rgba(60, 60, 67, 0.18);
+  --chip-bg: rgba(118, 118, 128, 0.12);
+  --keycap-bg: rgba(255, 255, 255, 0.9);
+  --keycap-border: rgba(60, 60, 67, 0.2);
+  --keycap-shadow: 0 1px 0 rgba(0, 0, 0, 0.08);
+
+  --focus-ring: 0 0 0 3px color-mix(in srgb, var(--accent) 32%, transparent);
+  --scrollbar-thumb: rgba(60, 60, 67, 0.22);
+  --scrollbar-thumb-hover: rgba(60, 60, 67, 0.36);
+}
+
+:root[data-appearance="light"] {
+  color-scheme: light;
+}
+
+:root[data-appearance="dark"] {
+  color-scheme: dark;
+  --canvas: #1c1c1e;
+  --surface: #2c2c2e;
+  --surface-elevated: #3a3a3c;
+  --surface-subtle: rgba(118, 118, 128, 0.24);
+  --surface-hover: rgba(255, 255, 255, 0.055);
+  --surface-active: rgba(255, 255, 255, 0.1);
+  --separator: rgba(255, 255, 255, 0.1);
+  --separator-strong: rgba(255, 255, 255, 0.18);
+
+  --text-primary: #f5f5f7;
+  --text-secondary: #aeaeb2;
+  --text-tertiary: #8e8e93;
+  --text-on-accent: #ffffff;
+
+  --accent: #0a84ff;
+  --accent-hover: #3399ff;
+  --accent-fill: #006ee6;
+  --accent-fill-hover: #005ec4;
+  --accent-text: #64b5ff;
+  --accent-soft: rgba(10, 132, 255, 0.18);
+
+  --semantic-recording: #ff453a;
+  --semantic-success: #30d158;
+  --semantic-success-text: #4be374;
+  --semantic-warning: #ff9f0a;
+  --semantic-warning-text: #ffb340;
+  --semantic-error: #ff453a;
+  --semantic-error-text: #ff7a72;
+
+  /* Liquid Glass (Тёмная тема) */
+  --glass-bg: rgba(22, 22, 26, 0.8);
+  --glass-bg-hover: rgba(30, 30, 36, 0.88);
+  --glass-border: rgba(255, 255, 255, 0.12);
+  --glass-specular: inset 0 0.5px 0 rgba(255, 255, 255, 0.22);
+  --glass-shadow:
+    0 12px 32px -4px rgba(0, 0, 0, 0.5),
+    0 4px 12px -2px rgba(0, 0, 0, 0.3);
+  --glass-trigger-shadow:
+    0 8px 20px -4px rgba(0, 0, 0, 0.48),
+    0 2px 6px -1px rgba(0, 0, 0, 0.28);
+  --glass-text: #f5f5f7;
+  --glass-text-secondary: #b5b5bc;
+  --glass-control-bg: rgba(255, 255, 255, 0.1);
+  --glass-control-hover: rgba(255, 255, 255, 0.18);
+  --glass-bar: #f5f5f7;
+  --glass-bar-muted: rgba(245, 245, 247, 0.36);
+
+  --segment-track: rgba(118, 118, 128, 0.24);
+  --segment-thumb: #48484a;
+  --segment-thumb-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.34),
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
+  --switch-track: rgba(120, 120, 128, 0.36);
+  --switch-thumb: #ffffff;
+  --switch-thumb-shadow:
+    0 2px 5px rgba(0, 0, 0, 0.42),
+    0 0.5px 1px rgba(0, 0, 0, 0.24);
+  --input-bg: rgba(0, 0, 0, 0.24);
+  --input-border: rgba(255, 255, 255, 0.14);
+  --chip-bg: rgba(255, 255, 255, 0.1);
+  --keycap-bg: rgba(255, 255, 255, 0.08);
+  --keycap-border: rgba(255, 255, 255, 0.16);
+  --keycap-shadow: 0 1px 0 rgba(0, 0, 0, 0.4);
+
+  --scrollbar-thumb: rgba(255, 255, 255, 0.2);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.34);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-appearance="light"]) {
+    color-scheme: dark;
+    --canvas: #1c1c1e;
+    --surface: #2c2c2e;
+    --surface-elevated: #3a3a3c;
+    --surface-subtle: rgba(118, 118, 128, 0.24);
+    --surface-hover: rgba(255, 255, 255, 0.055);
+    --surface-active: rgba(255, 255, 255, 0.1);
+    --separator: rgba(255, 255, 255, 0.1);
+    --separator-strong: rgba(255, 255, 255, 0.18);
+
+    --text-primary: #f5f5f7;
+    --text-secondary: #aeaeb2;
+    --text-tertiary: #8e8e93;
+    --text-on-accent: #ffffff;
+
+    --accent: #0a84ff;
+    --accent-hover: #3399ff;
+    --accent-fill: #006ee6;
+    --accent-fill-hover: #0a7dff;
+    --accent-text: #64b5ff;
+    --accent-soft: rgba(10, 132, 255, 0.18);
+
+    --semantic-recording: #ff453a;
+    --semantic-success: #30d158;
+    --semantic-success-text: #4be374;
+    --semantic-warning: #ff9f0a;
+    --semantic-warning-text: #ffb340;
+    --semantic-error: #ff453a;
+    --semantic-error-text: #ff7a72;
+
+    --glass-bg: rgba(22, 22, 26, 0.8);
+    --glass-bg-hover: rgba(30, 30, 36, 0.88);
+    --glass-border: rgba(255, 255, 255, 0.12);
+    --glass-specular: inset 0 0.5px 0 rgba(255, 255, 255, 0.22);
+    --glass-shadow:
+      0 12px 32px -4px rgba(0, 0, 0, 0.5),
+      0 4px 12px -2px rgba(0, 0, 0, 0.3);
+    --glass-trigger-shadow:
+      0 8px 20px -4px rgba(0, 0, 0, 0.48),
+      0 2px 6px -1px rgba(0, 0, 0, 0.28);
+    --glass-text: #f5f5f7;
+    --glass-text-secondary: #b5b5bc;
+    --glass-control-bg: rgba(255, 255, 255, 0.1);
+    --glass-control-hover: rgba(255, 255, 255, 0.18);
+    --glass-bar: #f5f5f7;
+    --glass-bar-muted: rgba(245, 245, 247, 0.36);
+
+    --segment-track: rgba(118, 118, 128, 0.24);
+    --segment-thumb: #48484a;
+    --segment-thumb-shadow:
+      0 1px 3px rgba(0, 0, 0, 0.34),
+      inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
+    --switch-track: rgba(120, 120, 128, 0.36);
+    --switch-thumb: #ffffff;
+    --switch-thumb-shadow:
+      0 2px 5px rgba(0, 0, 0, 0.42),
+      0 0.5px 1px rgba(0, 0, 0, 0.24);
+    --input-bg: rgba(0, 0, 0, 0.24);
+    --input-border: rgba(255, 255, 255, 0.14);
+    --chip-bg: rgba(255, 255, 255, 0.1);
+    --keycap-bg: rgba(255, 255, 255, 0.08);
+    --keycap-border: rgba(255, 255, 255, 0.16);
+    --keycap-shadow: 0 1px 0 rgba(0, 0, 0, 0.4);
+
+    --scrollbar-thumb: rgba(255, 255, 255, 0.2);
+    --scrollbar-thumb-hover: rgba(255, 255, 255, 0.34);
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  caret-color: var(--accent);
+}
+
+::selection {
+  background: color-mix(in srgb, var(--accent) 26%, transparent);
+  color: inherit;
+}
+
+:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Тонкие системные полосы прокрутки в стиле macOS */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --duration-fast: 90ms;
+    --duration-base: 120ms;
+    --duration-panel: 140ms;
+  }
+}
