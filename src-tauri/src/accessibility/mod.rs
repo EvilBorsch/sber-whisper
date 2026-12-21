@@ -24,7 +24,7 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux as platform;
 
-const POLL_INTERVAL_ACTIVE: Duration = Duration::from_millis(180);
+const POLL_INTERVAL_ACTIVE: Duration = Duration::from_millis(100);
 const POLL_INTERVAL_DISABLED: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -6,23 +6,29 @@ use tauri::WebviewWindow;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Ole::{
+    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayUnaccessData,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationValuePattern, UIA_ComboBoxControlTypeId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_TextEditPatternId, UIA_TextPatternId,
-    UIA_ValuePatternId,
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
+    IUIAutomationTextPattern2, IUIAutomationTextRange, IUIAutomationValuePattern,
+    UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_TextEditPatternId, UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowThreadProcessId,
+    SetWindowLongPtrW, SetWindowPos, GUITHREADINFO, GWL_EXSTYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use super::{AccessibilityStatus, FocusSample};
@@ -128,10 +134,16 @@ impl FocusPoller {
         let app_name = process_name_from_pid(pid).unwrap_or_default();
 
         let (rect, monitor, scale) = physical_rect_and_monitor(raw_rect);
+        let caret = if is_editable && !is_password {
+            query_caret_rect(&elem).or_else(query_win32_caret_rect)
+        } else {
+            None
+        };
 
         Some(FocusSample {
             input: FocusedInput {
                 rect,
+                caret,
                 app_name,
                 pid,
                 is_editable,
@@ -150,6 +162,123 @@ impl Drop for FocusPoller {
             unsafe { CoUninitialize() };
         }
     }
+}
+
+fn query_caret_rect(elem: &IUIAutomationElement) -> Option<ScreenRect> {
+    if let Ok(tp2) =
+        unsafe { elem.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) }
+    {
+        let mut is_active = windows::core::BOOL(0);
+        if let Ok(range) = unsafe { tp2.GetCaretRange(&mut is_active) } {
+            if let Some(rect) = first_rect_from_text_range(&range) {
+                return Some(rect);
+            }
+        }
+    }
+
+    if let Ok(tp) =
+        unsafe { elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+    {
+        if let Ok(selection) = unsafe { tp.GetSelection() } {
+            let count = unsafe { selection.Length().unwrap_or(0) };
+            if count > 0 {
+                if let Ok(range) = unsafe { selection.GetElement(0) } {
+                    if let Some(rect) = first_rect_from_text_range(&range) {
+                        return Some(rect);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn first_rect_from_text_range(range: &IUIAutomationTextRange) -> Option<ScreenRect> {
+    let sa = unsafe { range.GetBoundingRectangles().ok()? };
+    if sa.is_null() {
+        return None;
+    }
+
+    let result = unsafe {
+        let lbound = SafeArrayGetLBound(sa, 1).ok();
+        let ubound = SafeArrayGetUBound(sa, 1).ok();
+        let mut out = None;
+        if let (Some(lb), Some(ub)) = (lbound, ubound) {
+            let count = ub - lb + 1;
+            if count >= 4 {
+                let mut data_ptr = std::ptr::null_mut();
+                if SafeArrayAccessData(sa, &mut data_ptr).is_ok() && !data_ptr.is_null() {
+                    let values = std::slice::from_raw_parts(data_ptr as *const f64, count as usize);
+                    // Берём последний прямоугольник диапазона — при выделении текста каретка стоит в конце.
+                    let base = ((count / 4 - 1) * 4) as usize;
+                    let left = values[base];
+                    let top = values[base + 1];
+                    let width = values[base + 2];
+                    let height = values[base + 3];
+                    if left.is_finite()
+                        && top.is_finite()
+                        && width.is_finite()
+                        && height.is_finite()
+                        && height >= 6.0
+                    {
+                        out = Some(ScreenRect {
+                            x: left.round() as i32,
+                            y: top.round() as i32,
+                            width: width.max(1.0).round() as i32,
+                            height: height.round() as i32,
+                        });
+                    }
+                    let _ = SafeArrayUnaccessData(sa);
+                }
+            }
+        }
+        let _ = SafeArrayDestroy(sa);
+        out
+    };
+
+    result
+}
+
+// Фолбэк для классических Win32-полей (Блокнот, диалоги, WinForms), где UIA TextPattern отсутствует.
+fn query_win32_caret_rect() -> Option<ScreenRect> {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return None;
+    }
+    let thread_id = unsafe { GetWindowThreadProcessId(fg, None) };
+    if thread_id == 0 {
+        return None;
+    }
+
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetGUIThreadInfo(thread_id, &mut info).is_err() } || info.hwndCaret.0.is_null() {
+        return None;
+    }
+
+    let width = info.rcCaret.right - info.rcCaret.left;
+    let height = info.rcCaret.bottom - info.rcCaret.top;
+    if height < 6 {
+        return None;
+    }
+
+    let mut top_left = POINT {
+        x: info.rcCaret.left,
+        y: info.rcCaret.top,
+    };
+    if !unsafe { ClientToScreen(info.hwndCaret, &mut top_left).as_bool() } {
+        return None;
+    }
+
+    Some(ScreenRect {
+        x: top_left.x,
+        y: top_left.y,
+        width: width.max(1),
+        height,
+    })
 }
 
 fn process_name_from_pid(pid: u32) -> Option<String> {

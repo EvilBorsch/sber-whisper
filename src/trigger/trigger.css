@@ -54,20 +54,21 @@ body,
   border-radius: 50%;
   display: grid;
   place-items: center;
-  border: 1px solid var(--glass-border);
-  background: var(--glass-bg);
-  backdrop-filter: blur(28px) saturate(180%);
-  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  border: 1.5px solid var(--glass-trigger-border);
+  background: var(--glass-trigger-bg);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
   box-shadow: var(--glass-trigger-shadow), var(--glass-specular);
-  color: var(--glass-text);
-  opacity: 0.72;
+  color: var(--glass-trigger-icon);
+  opacity: 0.94;
   transform: scale(1);
   transition:
     opacity 160ms var(--ease-spring),
     transform 190ms var(--ease-spring),
     background var(--duration-fast) var(--ease-standard),
     border-color var(--duration-fast) var(--ease-standard),
-    color var(--duration-fast) var(--ease-standard);
+    color var(--duration-fast) var(--ease-standard),
+    box-shadow var(--duration-fast) var(--ease-standard);
 }
 
 .trigger-hit.is-visible .trigger-disc {
@@ -77,35 +78,40 @@ body,
 .trigger-hit:hover .trigger-disc,
 .trigger-hit:focus-visible .trigger-disc {
   opacity: 1;
-  background: var(--glass-bg-hover);
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--glass-border));
-  color: var(--accent);
-  transform: scale(1.06);
+  background: var(--accent-fill);
+  border-color: var(--accent-fill);
+  color: #ffffff;
+  box-shadow:
+    0 6px 16px -3px color-mix(in srgb, var(--accent-fill) 48%, rgba(0, 0, 0, 0.35)),
+    0 0 0 1px rgba(255, 255, 255, 0.24);
+  transform: scale(1.07);
 }
 
 @keyframes trigger-nudge {
   0% {
-    border-color: color-mix(in srgb, var(--accent) 55%, var(--glass-border));
+    border-color: var(--accent);
   }
 
   100% {
-    border-color: var(--glass-border);
+    border-color: var(--glass-trigger-border);
   }
 }
 
 .trigger-hit:active .trigger-disc,
 .trigger-hit.is-pressed .trigger-disc {
   opacity: 1;
+  background: var(--accent-fill-hover);
+  border-color: var(--accent-fill-hover);
+  color: #ffffff;
   transform: scale(0.93);
-  color: var(--accent);
 }
 
 .trigger-mic {
-  width: 16px;
-  height: 16px;
+  width: 17px;
+  height: 17px;
   fill: none;
   stroke: currentColor;
-  stroke-width: 1.75;
+  stroke-width: 2;
   stroke-linecap: round;
   stroke-linejoin: round;
 }

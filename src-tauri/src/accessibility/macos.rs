@@ -18,6 +18,7 @@ const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_AX_ERROR_SUCCESS: i32 = 0;
 const K_AX_VALUE_TYPE_CGPOINT: i32 = 1;
 const K_AX_VALUE_TYPE_CGSIZE: i32 = 2;
+const K_AX_VALUE_TYPE_CGRECT: i32 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -86,6 +87,12 @@ extern "C" {
         element: AXUIElementRef,
         attribute: CFStringRef,
         value: *mut CFTypeRef,
+    ) -> i32;
+    fn AXUIElementCopyParameterizedAttributeValue(
+        element: AXUIElementRef,
+        parameterized_attribute: CFStringRef,
+        parameter: CFTypeRef,
+        result: *mut CFTypeRef,
     ) -> i32;
     fn AXUIElementIsAttributeSettable(
         element: AXUIElementRef,
@@ -380,6 +387,11 @@ impl FocusPoller {
             y: origin.y + size.height / 2.0,
         };
         let monitor = monitor_bounds_at(center);
+        let caret = if is_editable && !is_password {
+            copy_caret_rect(focused.as_ptr())
+        } else {
+            None
+        };
 
         Some(FocusSample {
             input: FocusedInput {
@@ -389,6 +401,7 @@ impl FocusPoller {
                     width: size.width.round() as i32,
                     height: size.height.round() as i32,
                 },
+                caret,
                 app_name,
                 pid: pid.max(0) as u32,
                 is_editable,
@@ -398,4 +411,39 @@ impl FocusPoller {
             scale: 1.0,
         })
     }
+}
+
+fn copy_caret_rect(element: AXUIElementRef) -> Option<ScreenRect> {
+    let selected_range = copy_attr(element, "AXSelectedTextRange")?;
+    let attr_name = make_cf_string("AXBoundsForRange")?;
+    let mut raw: CFTypeRef = ptr::null();
+    let err = unsafe {
+        AXUIElementCopyParameterizedAttributeValue(
+            element,
+            attr_name.as_ptr(),
+            selected_range.as_ptr(),
+            &mut raw,
+        )
+    };
+    if err != K_AX_ERROR_SUCCESS {
+        return None;
+    }
+    let bounds_val = CfGuard::new(raw)?;
+    let mut rect = CGRect::default();
+    let ok = unsafe {
+        AXValueGetValue(
+            bounds_val.as_ptr(),
+            K_AX_VALUE_TYPE_CGRECT,
+            &mut rect as *mut CGRect as *mut c_void,
+        )
+    };
+    if !ok || rect.size.height < 6.0 {
+        return None;
+    }
+    Some(ScreenRect {
+        x: rect.origin.x.round() as i32,
+        y: rect.origin.y.round() as i32,
+        width: rect.size.width.max(1.0).round() as i32,
+        height: rect.size.height.round() as i32,
+    })
 }

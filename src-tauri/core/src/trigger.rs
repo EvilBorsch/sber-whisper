@@ -2,9 +2,11 @@ use serde::{Deserialize, Serialize};
 
 const DEFAULT_BADGE_SIZE: i32 = 44;
 const INPUT_GAP: i32 = 6;
+const CARET_GAP: i32 = 14;
 const MONITOR_MARGIN: i32 = 8;
 const MIN_INPUT_WIDTH: i32 = 24;
 const MIN_INPUT_HEIGHT: i32 = 12;
+const MIN_CARET_HEIGHT: i32 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenRect {
@@ -25,6 +27,8 @@ pub struct MonitorBounds {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FocusedInput {
     pub rect: ScreenRect,
+    #[serde(default)]
+    pub caret: Option<ScreenRect>,
     pub app_name: String,
     pub pid: u32,
     pub is_editable: bool,
@@ -168,8 +172,19 @@ impl InputTriggerController {
 
         let badge_size = (self.badge_size as f64 * scale).round() as i32;
         let gap = (INPUT_GAP as f64 * scale).round() as i32;
+        let caret_gap = (CARET_GAP as f64 * scale).round() as i32;
         let margin = (MONITOR_MARGIN as f64 * scale).round() as i32;
-        let (x, y) = compute_badge_position(input.rect, monitor, badge_size, gap, margin);
+        let min_caret_height = (MIN_CARET_HEIGHT as f64 * scale).round() as i32;
+
+        // Если ОС отдала позицию текстовой каретки, ставим иконку прямо рядом с ней.
+        let valid_caret = input
+            .caret
+            .filter(|c| is_caret_usable(*c, input.rect, min_caret_height, scale));
+        let (x, y) = if let Some(caret) = valid_caret {
+            compute_caret_badge_position(caret, monitor, badge_size, caret_gap, margin)
+        } else {
+            compute_badge_position(input.rect, monitor, badge_size, gap, margin)
+        };
         TriggerDecision::Show {
             x,
             y,
@@ -193,6 +208,48 @@ fn normalize_app_name(raw: &str) -> String {
         .or_else(|| trimmed.strip_suffix(".app"))
         .unwrap_or(&trimmed)
         .to_string()
+}
+
+fn is_caret_usable(caret: ScreenRect, input_rect: ScreenRect, min_height: i32, scale: f64) -> bool {
+    if caret.height < min_height || caret.width < 0 {
+        return false;
+    }
+    // Отбрасываем мусорные нулевые координаты (0,0) и каретку, ушедшую далеко за пределы поля.
+    if caret.x == 0 && caret.y == 0 && (input_rect.x > 64 || input_rect.y > 64) {
+        return false;
+    }
+    let pad = (48.0 * scale).round() as i32;
+    let in_x = caret.x >= input_rect.x - pad && caret.x <= input_rect.x + input_rect.width + pad;
+    let in_y = caret.y >= input_rect.y - pad && caret.y <= input_rect.y + input_rect.height + pad;
+    in_x && in_y
+}
+
+fn compute_caret_badge_position(
+    caret: ScreenRect,
+    monitor: Option<MonitorBounds>,
+    badge_size: i32,
+    gap: i32,
+    margin: i32,
+) -> (i32, i32) {
+    let right_x = caret.x + caret.width.max(1) + gap;
+    let center_y = caret.y + (caret.height - badge_size) / 2;
+
+    let Some(mon) = monitor else {
+        return (right_x, center_y);
+    };
+
+    let min_x = mon.x + margin;
+    let max_x = (mon.x + mon.width - badge_size - margin).max(min_x);
+    let min_y = mon.y + margin;
+    let max_y = (mon.y + mon.height - badge_size - margin).max(min_y);
+
+    let x = if right_x <= max_x {
+        right_x
+    } else {
+        caret.x - badge_size - gap
+    };
+
+    (x.clamp(min_x, max_x), center_y.clamp(min_y, max_y))
 }
 
 fn compute_badge_position(
@@ -241,6 +298,7 @@ mod tests {
                 width: 400,
                 height: 36,
             },
+            caret: None,
             app_name: "Chrome.exe".to_string(),
             pid: 4242,
             is_editable: true,
@@ -491,6 +549,74 @@ mod tests {
             TriggerDecision::Show {
                 x: 5125, // 5200 - 66 - 9
                 y: 12,   // clamped to 0 + 12
+                app_name: "Chrome.exe".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn anchors_badge_beside_caret_inside_large_editor_and_keeps_dismiss_while_typing() {
+        let mut ctrl = InputTriggerController::new(1000);
+        let mon = Some(hd_monitor());
+        let mut editor = sample_input();
+        editor.rect = ScreenRect {
+            x: 100,
+            y: 100,
+            width: 1400,
+            height: 600,
+        };
+        editor.caret = Some(ScreenRect {
+            x: 260,
+            y: 220,
+            width: 2,
+            height: 20,
+        });
+
+        // Бейдж ставится прямо рядом с кареткой (260 + 2 + 14 = 276), а не у правого края 1400px-редактора.
+        assert_eq!(
+            ctrl.evaluate(Some(&editor), mon, false),
+            TriggerDecision::Show {
+                x: 276,
+                y: 208, // 220 + (20 - 44) / 2
+                app_name: "Chrome.exe".to_string(),
+            }
+        );
+
+        // При правом клике dismiss сохраняется даже когда каретка двигается дальше по строке.
+        ctrl.dismiss_current();
+        editor.caret = Some(ScreenRect {
+            x: 340,
+            y: 220,
+            width: 2,
+            height: 20,
+        });
+        assert_eq!(ctrl.evaluate(Some(&editor), mon, false), TriggerDecision::Hide);
+    }
+
+    #[test]
+    fn flips_caret_badge_to_left_near_right_edge() {
+        let mut ctrl = InputTriggerController::new(1000);
+        let mon = Some(hd_monitor());
+        let mut input = sample_input();
+        input.rect = ScreenRect {
+            x: 1200,
+            y: 200,
+            width: 710,
+            height: 40,
+        };
+        input.caret = Some(ScreenRect {
+            x: 1890,
+            y: 210,
+            width: 2,
+            height: 20,
+        });
+
+        // Справа от каретки места нет -> бейдж уходит слева от каретки (1890 - 44 - 14 = 1832).
+        assert_eq!(
+            ctrl.evaluate(Some(&input), mon, false),
+            TriggerDecision::Show {
+                x: 1832,
+                y: 198,
                 app_name: "Chrome.exe".to_string(),
             }
         );

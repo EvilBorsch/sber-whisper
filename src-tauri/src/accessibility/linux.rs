@@ -36,6 +36,24 @@ def emit_focus(acc):
             print('null', flush=True)
             return
         ext = comp.get_extents(Atspi.CoordType.SCREEN)
+        caret = None
+        if editable and not is_password:
+            try:
+                ti = acc.get_text_iface()
+                if ti is not None:
+                    offset = ti.get_caret_offset()
+                    cext = ti.get_character_extents(max(0, offset), Atspi.CoordType.SCREEN)
+                    if cext.height <= 0 and offset > 0:
+                        cext = ti.get_character_extents(offset - 1, Atspi.CoordType.SCREEN)
+                    if cext.height >= 6:
+                        caret = {
+                            'x': int(cext.x),
+                            'y': int(cext.y),
+                            'width': max(1, int(cext.width)),
+                            'height': int(cext.height),
+                        }
+            except Exception:
+                caret = None
         app = acc.get_application()
         app_name = app.get_name() if app else ''
         pid = acc.get_process_id() if hasattr(acc, 'get_process_id') else 0
@@ -44,6 +62,7 @@ def emit_focus(acc):
             'y': int(ext.y),
             'width': int(ext.width),
             'height': int(ext.height),
+            'caret': caret,
             'app_name': str(app_name or ''),
             'pid': max(0, int(pid or 0)),
             'is_editable': bool(editable),
@@ -59,11 +78,16 @@ def on_focus(ev):
     else:
         print('null', flush=True)
 
+def on_caret(ev):
+    emit_focus(ev.source)
+
 def on_deactivate(_ev):
     print('null', flush=True)
 
 focus_listener = Atspi.EventListener.new(on_focus)
 focus_listener.register('object:state-changed:focused')
+caret_listener = Atspi.EventListener.new(on_caret)
+caret_listener.register('object:text-caret-moved')
 deactivate_listener = Atspi.EventListener.new(on_deactivate)
 deactivate_listener.register('window:deactivate')
 Atspi.event_main()
@@ -75,6 +99,8 @@ struct LinuxFocusPayload {
     y: i32,
     width: i32,
     height: i32,
+    #[serde(default)]
+    caret: Option<ScreenRect>,
     app_name: String,
     pid: u32,
     is_editable: bool,
@@ -229,6 +255,7 @@ impl FocusPoller {
                                     width: p.width,
                                     height: p.height,
                                 },
+                                caret: p.caret,
                                 app_name: p.app_name,
                                 pid: p.pid,
                                 is_editable: p.is_editable,

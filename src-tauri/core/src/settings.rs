@@ -35,7 +35,7 @@ impl Default for AppSettings {
             hotkey: default_hotkey,
             popup_timeout_sec: 10,
             model_keepalive_min: 5,
-            auto_launch: false,
+            auto_launch: true,
             language_mode: "auto".to_string(),
             model_variant: "gigaam-v4-e2e-rnnt".to_string(),
             quantization: "int8".to_string(),
