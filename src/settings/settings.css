@@ -638,6 +638,120 @@ body,
   flex-wrap: wrap;
 }
 
+/* Онбординг разрешений macOS */
+.title-sub {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.permissions-body {
+  gap: 12px;
+}
+
+.permissions-intro {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 4px;
+}
+
+.permissions-intro h2 {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.permissions-intro p {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.permission-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  border: 1px solid var(--separator);
+}
+
+.permission-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.permission-glyph {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.permission-card.is-granted .permission-glyph {
+  background: color-mix(in srgb, var(--semantic-success) 14%, transparent);
+  color: var(--semantic-success-text);
+}
+
+.permission-glyph svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.permission-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.permission-title {
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.permission-desc {
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.permission-steps {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: var(--text-sm);
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.permission-steps strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.permission-action {
+  align-self: flex-start;
+}
+
 /* Игнорируемые приложения: чипы + инлайн-ввод */
 .chip-list {
   display: flex;

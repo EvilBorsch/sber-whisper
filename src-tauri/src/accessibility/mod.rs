@@ -59,6 +59,11 @@ pub fn open_accessibility_settings() -> Result<(), String> {
     platform::open_accessibility_settings()
 }
 
+pub fn activate_application() {
+    #[cfg(target_os = "macos")]
+    platform::activate_application();
+}
+
 pub fn configure_non_activating_window(window: &WebviewWindow) {
     platform::configure_non_activating_window(window);
 }

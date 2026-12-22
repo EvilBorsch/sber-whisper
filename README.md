@@ -12,7 +12,7 @@ Cross-platform desktop voice-to-text app (**Windows, macOS, and Linux**) powered
 
 ## Platform Permissions & Notes
 - **Windows:** UI Automation works out of the box. Overlay windows use `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` and physical mixed-DPI positioning so clicking the mic badge never steals focus.
-- **macOS:** Requires **Microphone** and **Accessibility** permissions (for input-field detection and synthetic `Cmd+V` insertion). You can check status and open macOS Privacy -> Accessibility directly from **Settings -> Input Trigger**.
+- **macOS:** Runs as a menu-bar app (no Dock icon). Left-click the menu bar icon to open Sber Whisper — if **Accessibility** or **Microphone** access is missing, the window detects it and shows step-by-step instructions with buttons to open the right System Settings pane (access is detected automatically after granting). Right-click the icon for **Settings** / **Quit**. Manual launch opens the window; auto-launch (`--silent`) stays hidden.
 - **Linux:** Input-field detection uses **AT-SPI2** (with graceful degradation when disabled). Text insertion supports both **X11** (`enigo`) and **Wayland** (`wtype` or `ydotool`; if neither is installed on Wayland, text is copied to clipboard with a clear notice).
 
 ## Stack

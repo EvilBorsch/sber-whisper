@@ -3222,6 +3222,7 @@ name = "sber-whisper"
 version = "0.4.0"
 dependencies = [
  "arboard",
+ "block2",
  "chrono",
  "enigo",
  "sber-whisper-core",

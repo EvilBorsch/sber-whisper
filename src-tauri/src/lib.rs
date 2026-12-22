@@ -1,6 +1,9 @@
 mod accessibility;
 mod paste;
+mod permissions;
 mod sidecar;
+#[cfg(target_os = "macos")]
+mod tray_menu;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -16,6 +19,7 @@ use sber_whisper_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+#[cfg(not(target_os = "macos"))]
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewWindow};
@@ -32,7 +36,11 @@ use sidecar::{
 const SETTINGS_FILE_NAME: &str = "app_settings.json";
 const APP_LOG_NAME: &str = "app.log";
 const LOG_ROTATE_SIZE_BYTES: u64 = 2 * 1024 * 1024;
+#[cfg(not(target_os = "macos"))]
 const TRAY_ICON: tauri::image::Image<'_> = tauri::include_image!("./icons/32x32.png");
+#[cfg(target_os = "macos")]
+const TRAY_ICON_TEMPLATE: tauri::image::Image<'_> =
+    tauri::include_image!("./icons/tray-template.png");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioDevice {
@@ -540,16 +548,21 @@ fn hide_popup(app: AppHandle) -> Result<(), String> {
     hide_popup_inner(&app)
 }
 
-#[tauri::command]
-fn open_settings_window(app: AppHandle) -> Result<(), String> {
-    let settings = settings_window(&app)?;
+pub(crate) fn show_settings_window(app: &AppHandle) -> Result<(), String> {
+    let settings = settings_window(app)?;
     settings
         .show()
         .map_err(|e| format!("failed to show settings: {e}"))?;
     settings
         .set_focus()
         .map_err(|e| format!("failed to focus settings: {e}"))?;
+    accessibility::activate_application();
     Ok(())
+}
+
+#[tauri::command]
+fn open_settings_window(app: AppHandle) -> Result<(), String> {
+    show_settings_window(&app)
 }
 
 #[tauri::command]
@@ -636,6 +649,18 @@ fn open_accessibility_settings() -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn get_permissions_status() -> Result<permissions::PermissionsStatus, String> {
+    tauri::async_runtime::spawn_blocking(permissions::check_permissions_status)
+        .await
+        .map_err(|e| format!("failed to check permissions status: {e}"))
+}
+
+#[tauri::command]
+fn open_microphone_settings() -> Result<(), String> {
+    permissions::open_microphone_settings()
+}
+
+#[tauri::command]
 fn get_runtime_status(app: AppHandle) -> RuntimeStatus {
     let shared = app.state::<SharedState>();
     let running = is_sidecar_running(&shared);
@@ -655,29 +680,67 @@ fn init_sidecar(app: &AppHandle) {
 }
 
 fn build_tray(app: &AppHandle) -> Result<(), String> {
-    let settings_item = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)
-        .map_err(|e| format!("failed to create settings menu item: {e}"))?;
-    let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)
-        .map_err(|e| format!("failed to create quit menu item: {e}"))?;
+    let builder = TrayIconBuilder::new().tooltip("Sber Whisper");
 
-    let menu = Menu::with_items(app, &[&settings_item, &quit_item])
-        .map_err(|e| format!("failed to create tray menu: {e}"))?;
+    #[cfg(not(target_os = "macos"))]
+    let builder = {
+        let settings_item = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)
+            .map_err(|e| format!("failed to create settings menu item: {e}"))?;
+        let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)
+            .map_err(|e| format!("failed to create quit menu item: {e}"))?;
+        let menu = Menu::with_items(app, &[&settings_item, &quit_item])
+            .map_err(|e| format!("failed to create tray menu: {e}"))?;
 
-    let tray = TrayIconBuilder::new()
-        .icon(TRAY_ICON.clone())
-        .menu(&menu)
-        .show_menu_on_left_click(true)
-        .on_menu_event(|app, event| match event.id.as_ref() {
-            "settings" => {
-                let _ = open_settings_window(app.clone());
+        builder
+            .icon(TRAY_ICON.clone())
+            .menu(&menu)
+            .show_menu_on_left_click(true)
+            .on_menu_event(|app, event| match event.id.as_ref() {
+                "settings" => {
+                    let _ = open_settings_window(app.clone());
+                }
+                "quit" => {
+                    app.exit(0);
+                }
+                _ => {}
+            })
+    };
+
+    // На macOS левый клик открывает окно с проверкой доступов, правый — нативное меню.
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .icon(TRAY_ICON_TEMPLATE.clone())
+        .icon_as_template(true)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if let tauri::tray::TrayIconEvent::Click {
+                button,
+                button_state: tauri::tray::MouseButtonState::Up,
+                ..
+            } = event
+            {
+                match button {
+                    tauri::tray::MouseButton::Left => {
+                        let _ = open_settings_window(tray.app_handle().clone());
+                    }
+                    tauri::tray::MouseButton::Right => tray_menu::show_context_menu(),
+                    _ => {}
+                }
             }
-            "quit" => {
-                app.exit(0);
-            }
-            _ => {}
-        })
+        });
+
+    let tray = builder
         .build(app)
         .map_err(|e| format!("failed to create tray icon: {e}"))?;
+
+    #[cfg(target_os = "macos")]
+    if let Ok(Some(status_item)) = tray.with_inner_tray_icon(|inner| {
+        inner
+            .ns_status_item()
+            .map(|item| &*item as *const _ as usize)
+    }) {
+        tray_menu::init(app, status_item);
+    }
 
     // Tauri удаляет значок и может завершить приложение при освобождении дескриптора.
     std::mem::forget(tray);
@@ -706,10 +769,6 @@ fn setup_windows(app: &AppHandle) {
 }
 
 fn setup_app(app: &AppHandle) -> Result<(), String> {
-    // Accessory-режим: приложение живёт в трее, не показывается в Dock и не перехватывает фокус.
-    #[cfg(target_os = "macos")]
-    let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-
     let settings = load_settings_from_disk(app);
     let _ = save_settings_to_disk(app, &settings);
 
@@ -747,6 +806,15 @@ fn setup_app(app: &AppHandle) -> Result<(), String> {
 
     init_sidecar(app);
     accessibility::start_monitor(app.clone());
+
+    // Автозапуск передаёт --silent; ручной запуск на macOS сразу открывает окно с проверкой доступов.
+    #[cfg(target_os = "macos")]
+    if !std::env::args().any(|arg| arg == "--silent") {
+        if let Err(e) = open_settings_window(app.clone()) {
+            log_line(app, &format!("failed to open settings window at launch: {e}"));
+        }
+    }
+
     log_line(app, "application setup complete");
 
     Ok(())
@@ -754,7 +822,7 @@ fn setup_app(app: &AppHandle) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let mut app = tauri::Builder::default()
         .manage(SharedState::new(AppSettings::default()))
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(
@@ -790,6 +858,8 @@ pub fn run() {
             list_audio_devices,
             get_accessibility_status,
             open_accessibility_settings,
+            get_permissions_status,
+            open_microphone_settings,
             get_runtime_status,
         ])
         .on_window_event(|window, event| {
@@ -808,13 +878,22 @@ pub fn run() {
             }
         })
         .build(tauri::generate_context!())
-        .expect("failed to build tauri app")
-        .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { .. } = event {
-                cleanup_sidecar(app);
-                accessibility::cleanup_accessibility(app);
-            }
-        });
+        .expect("failed to build tauri app");
+
+    #[cfg(target_os = "macos")]
+    app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+    app.run(|app, event| match event {
+        tauri::RunEvent::ExitRequested { .. } => {
+            cleanup_sidecar(app);
+            accessibility::cleanup_accessibility(app);
+        }
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen { .. } => {
+            let _ = open_settings_window(app.clone());
+        }
+        _ => {}
+    });
 }
 
 #[cfg(test)]

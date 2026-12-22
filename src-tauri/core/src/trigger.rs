@@ -227,6 +227,105 @@ fn normalize_app_name(raw: &str) -> String {
         .to_string()
 }
 
+// Оценивает позицию каретки в однострочном поле по тексту до курсора,
+// когда ОС не отдаёт прямоугольник каретки (например, адресная строка Chrome).
+pub fn estimate_single_line_caret_rect(
+    input_rect: ScreenRect,
+    text_before_caret: &str,
+    scale: f64,
+) -> Option<ScreenRect> {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let max_single_line_h = (64.0 * scale).round() as i32;
+    let min_w = (40.0 * scale).round() as i32;
+    if input_rect.height <= 0 || input_rect.height > max_single_line_h || input_rect.width < min_w {
+        return None;
+    }
+
+    let current_line = text_before_caret
+        .rsplit(['\n', '\r'])
+        .next()
+        .unwrap_or("");
+    let font_px = (input_rect.height as f64 * 0.56).clamp(12.0 * scale, 20.0 * scale);
+    let text_width: f64 = current_line
+        .chars()
+        .map(|c| {
+            let factor = if matches!(
+                c,
+                ' ' | '.'
+                    | ','
+                    | ':'
+                    | ';'
+                    | '!'
+                    | '|'
+                    | 'i'
+                    | 'l'
+                    | 'I'
+                    | '1'
+                    | 't'
+                    | 'f'
+                    | 'r'
+                    | 'j'
+                    | '/'
+                    | '\\'
+                    | '-'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '\''
+                    | '`'
+            ) {
+                0.34
+            } else if matches!(
+                c,
+                'm' | 'w'
+                    | 'M'
+                    | 'W'
+                    | 'ж'
+                    | 'Ж'
+                    | 'ш'
+                    | 'Ш'
+                    | 'щ'
+                    | 'Щ'
+                    | 'ю'
+                    | 'Ю'
+                    | 'ф'
+                    | 'Ф'
+                    | 'ы'
+                    | 'Ы'
+                    | '@'
+                    | '%'
+                    | '#'
+                    | '—'
+            ) || (c as u32) >= 0x2E80
+            {
+                0.78
+            } else if c.is_uppercase() || c.is_ascii_digit() {
+                0.62
+            } else {
+                0.56
+            };
+            font_px * factor
+        })
+        .sum();
+
+    let left_inset = (6.0 * scale).round() as i32;
+    let right_margin = (4.0 * scale).round() as i32;
+    let max_x = (input_rect.x + input_rect.width - right_margin).max(input_rect.x);
+    let caret_x = (input_rect.x + left_inset + text_width.round() as i32).clamp(input_rect.x, max_x);
+
+    Some(ScreenRect {
+        x: caret_x,
+        y: input_rect.y,
+        width: 2,
+        height: input_rect.height.max((20.0 * scale).round() as i32),
+    })
+}
+
 fn is_caret_usable(caret: ScreenRect, input_rect: ScreenRect, min_height: i32, scale: f64) -> bool {
     if caret.height < min_height || caret.width < 0 {
         return false;
@@ -346,6 +445,39 @@ mod tests {
                 app_name: "Chrome.exe".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn estimates_caret_near_text_in_wide_single_line_input() {
+        let omnibox = ScreenRect {
+            x: 284,
+            y: 49,
+            width: 1141,
+            height: 24,
+        };
+
+        let empty_caret = estimate_single_line_caret_rect(omnibox, "", 1.0).unwrap();
+        assert_eq!(empty_caret.x, 290);
+        assert_eq!(empty_caret.y, 49);
+
+        let short_caret = estimate_single_line_caret_rect(omnibox, "фывфыв", 1.0).unwrap();
+        assert!(
+            short_caret.x > 330 && short_caret.x < 370,
+            "unexpected short caret x={}",
+            short_caret.x
+        );
+
+        let long_url = "https://example.com/".repeat(20);
+        let clamped_caret = estimate_single_line_caret_rect(omnibox, &long_url, 1.0).unwrap();
+        assert_eq!(clamped_caret.x, 284 + 1141 - 4);
+
+        let tall_editor = ScreenRect {
+            x: 100,
+            y: 100,
+            width: 900,
+            height: 300,
+        };
+        assert!(estimate_single_line_caret_rect(tall_editor, "hello", 1.0).is_none());
     }
 
     #[test]

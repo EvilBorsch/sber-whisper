@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use sber_whisper_core::{FocusedInput, MonitorBounds, ScreenRect};
+use sber_whisper_core::{estimate_single_line_caret_rect, FocusedInput, MonitorBounds, ScreenRect};
 use tauri::WebviewWindow;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
@@ -136,7 +136,22 @@ impl FocusPoller {
 
         let (rect, monitor, scale) = physical_rect_and_monitor(raw_rect);
         let caret = if is_editable && !is_password {
-            query_caret_rect(&elem, scale).or_else(query_win32_caret_rect)
+            query_caret_rect(&elem, rect, scale)
+                .or_else(query_win32_caret_rect)
+                .or_else(|| {
+                    if control_type == UIA_EditControlTypeId
+                        || control_type == UIA_ComboBoxControlTypeId
+                    {
+                        let value = value_pattern
+                            .as_ref()
+                            .and_then(|vp| unsafe { vp.CurrentValue().ok() })
+                            .map(|b| b.to_string())
+                            .unwrap_or_default();
+                        estimate_single_line_caret_rect(rect, &value, scale)
+                    } else {
+                        None
+                    }
+                })
         } else {
             None
         };
@@ -165,13 +180,17 @@ impl Drop for FocusPoller {
     }
 }
 
-fn query_caret_rect(elem: &IUIAutomationElement, scale: f64) -> Option<ScreenRect> {
+fn query_caret_rect(
+    elem: &IUIAutomationElement,
+    input_rect: ScreenRect,
+    scale: f64,
+) -> Option<ScreenRect> {
     if let Ok(tp2) =
         unsafe { elem.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) }
     {
         let mut is_active = windows::core::BOOL(0);
         if let Ok(range) = unsafe { tp2.GetCaretRange(&mut is_active) } {
-            if let Some(rect) = caret_rect_from_text_range(&range, scale) {
+            if let Some(rect) = caret_rect_from_text_range(&range, input_rect, scale) {
                 return Some(rect);
             }
         }
@@ -184,7 +203,7 @@ fn query_caret_rect(elem: &IUIAutomationElement, scale: f64) -> Option<ScreenRec
             let count = unsafe { selection.Length().unwrap_or(0) };
             if count > 0 {
                 if let Ok(range) = unsafe { selection.GetElement(0) } {
-                    if let Some(rect) = caret_rect_from_text_range(&range, scale) {
+                    if let Some(rect) = caret_rect_from_text_range(&range, input_rect, scale) {
                         return Some(rect);
                     }
                 }
@@ -195,65 +214,152 @@ fn query_caret_rect(elem: &IUIAutomationElement, scale: f64) -> Option<ScreenRec
     None
 }
 
-// Chromium/Electron для свёрнутого диапазона часто отдают пустой массив прямоугольников,
-// поэтому при пустом ответе берём границу соседнего символа или строки.
-fn caret_rect_from_text_range(range: &IUIAutomationTextRange, scale: f64) -> Option<ScreenRect> {
+fn is_usable_uia_rect(
+    left: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+    input_rect: ScreenRect,
+    scale: f64,
+    reject_wide: bool,
+) -> bool {
+    if height < 1.0 || width < 0.0 {
+        return false;
+    }
+    if left == 0.0 && top == 0.0 && (input_rect.x > 64 || input_rect.y > 64) {
+        return false;
+    }
+    if reject_wide && width > 24.0 * scale {
+        return false;
+    }
+    let pad = 48.0 * scale;
+    let in_x = left >= input_rect.x as f64 - pad
+        && left <= (input_rect.x + input_rect.width) as f64 + pad;
+    let in_y = top >= input_rect.y as f64 - pad
+        && top <= (input_rect.y + input_rect.height) as f64 + pad;
+    in_x && in_y
+}
+
+// Chromium/Electron для свёрнутого диапазона часто отдают пустой массив прямоугольников
+// или прямоугольник на всю ширину поля, поэтому проверяем соседние символы и текст до каретки.
+fn caret_rect_from_text_range(
+    range: &IUIAutomationTextRange,
+    input_rect: ScreenRect,
+    scale: f64,
+) -> Option<ScreenRect> {
     let min_line_h = (22.0 * scale).round().max(16.0);
+    let is_collapsed = unsafe {
+        range
+            .CompareEndpoints(
+                TextPatternRangeEndpoint_Start,
+                range,
+                TextPatternRangeEndpoint_End,
+            )
+            .map(|c| c == 0)
+            .unwrap_or(true)
+    };
 
     if let Some((left, top, width, height)) = last_rect_from_text_range(range) {
-        return Some(ScreenRect {
-            x: (left + width).round() as i32,
-            y: top.round() as i32,
-            width: 2,
-            height: height.max(min_line_h).round() as i32,
-        });
+        if is_usable_uia_rect(left, top, width, height, input_rect, scale, is_collapsed) {
+            return Some(ScreenRect {
+                x: (left + width).round() as i32,
+                y: top.round() as i32,
+                width: 2,
+                height: height.max(min_line_h).round() as i32,
+            });
+        }
     }
 
+    let mut moved_prev = 0;
     if let Ok(prev_range) = unsafe { range.Clone() } {
-        let moved = unsafe {
+        moved_prev = unsafe {
             prev_range
                 .MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -1)
                 .unwrap_or(0)
         };
-        if moved != 0 {
+        if moved_prev != 0 {
             if let Some((left, top, width, height)) = last_rect_from_text_range(&prev_range) {
-                return Some(ScreenRect {
-                    x: (left + width).round() as i32,
-                    y: top.round() as i32,
-                    width: 2,
-                    height: height.max(min_line_h).round() as i32,
-                });
+                if is_usable_uia_rect(left, top, width, height, input_rect, scale, false) {
+                    return Some(ScreenRect {
+                        x: (left + width).round() as i32,
+                        y: top.round() as i32,
+                        width: 2,
+                        height: height.max(min_line_h).round() as i32,
+                    });
+                }
             }
         }
     }
 
+    let mut moved_next = 0;
     if let Ok(next_range) = unsafe { range.Clone() } {
-        let moved = unsafe {
+        moved_next = unsafe {
             next_range
                 .MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, 1)
                 .unwrap_or(0)
         };
-        if moved != 0 {
-            if let Some((left, top, _width, height)) = first_rect_from_text_range(&next_range) {
-                return Some(ScreenRect {
-                    x: left.round() as i32,
-                    y: top.round() as i32,
-                    width: 2,
-                    height: height.max(min_line_h).round() as i32,
-                });
+        if moved_next != 0 {
+            if let Some((left, top, width, height)) = first_rect_from_text_range(&next_range) {
+                if is_usable_uia_rect(left, top, width, height, input_rect, scale, false) {
+                    return Some(ScreenRect {
+                        x: left.round() as i32,
+                        y: top.round() as i32,
+                        width: 2,
+                        height: height.max(min_line_h).round() as i32,
+                    });
+                }
             }
         }
     }
 
     if let Ok(line_range) = unsafe { range.Clone() } {
         if unsafe { line_range.ExpandToEnclosingUnit(TextUnit_Line) }.is_ok() {
-            if let Some((left, top, width, height)) = last_rect_from_text_range(&line_range) {
-                return Some(ScreenRect {
-                    x: (left + width).round() as i32,
-                    y: top.round() as i32,
-                    width: 2,
-                    height: height.max(min_line_h).round() as i32,
-                });
+            // Если слева символов нет (пустое поле или начало строки), ставим каретку в левый край.
+            if moved_prev == 0 {
+                if let Some((left, top, width, height)) = first_rect_from_text_range(&line_range) {
+                    if is_usable_uia_rect(left, top, width, height, input_rect, scale, false) {
+                        return Some(ScreenRect {
+                            x: left.round() as i32,
+                            y: top.round() as i32,
+                            width: 2,
+                            height: height.max(min_line_h).round() as i32,
+                        });
+                    }
+                }
+                return estimate_single_line_caret_rect(input_rect, "", scale);
+            }
+
+            if moved_next == 0 {
+                if let Some((left, top, width, height)) = last_rect_from_text_range(&line_range) {
+                    if is_usable_uia_rect(left, top, width, height, input_rect, scale, false)
+                        && width < (input_rect.width as f64 * 0.9)
+                    {
+                        return Some(ScreenRect {
+                            x: (left + width).round() as i32,
+                            y: top.round() as i32,
+                            width: 2,
+                            height: height.max(min_line_h).round() as i32,
+                        });
+                    }
+                }
+            }
+
+            if unsafe {
+                line_range.MoveEndpointByRange(
+                    TextPatternRangeEndpoint_End,
+                    range,
+                    TextPatternRangeEndpoint_Start,
+                )
+            }
+            .is_ok()
+            {
+                if let Ok(prefix) = unsafe { line_range.GetText(256) } {
+                    if let Some(est) =
+                        estimate_single_line_caret_rect(input_rect, &prefix.to_string(), scale)
+                    {
+                        return Some(est);
+                    }
+                }
             }
         }
     }

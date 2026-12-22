@@ -35,6 +35,12 @@ export interface AccessibilityStatus {
   detail: string;
 }
 
+export interface PermissionsStatus {
+  platform: string;
+  accessibility: boolean;
+  microphone: boolean;
+}
+
 export interface RuntimeStatus {
   phase: string;
   model_ready: boolean;
@@ -228,6 +234,28 @@ export async function openAccessibilitySettings(): Promise<void> {
     return;
   }
   return invoke("open_accessibility_settings");
+}
+
+export async function getPermissionsStatus(): Promise<PermissionsStatus> {
+  if (!isTauriRuntime()) {
+    const demo = readUrlParam("permissions");
+    if (demo === "missing") {
+      return { platform: "macos", accessibility: false, microphone: true };
+    }
+    if (demo === "all-missing") {
+      return { platform: "macos", accessibility: false, microphone: false };
+    }
+    const isMac = typeof navigator !== "undefined" && navigator.platform.startsWith("Mac");
+    return { platform: isMac ? "macos" : "windows", accessibility: true, microphone: true };
+  }
+  return invoke<PermissionsStatus>("get_permissions_status");
+}
+
+export async function openMicrophoneSettings(): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  return invoke("open_microphone_settings");
 }
 
 export async function getRuntimeStatus(): Promise<RuntimeStatus> {

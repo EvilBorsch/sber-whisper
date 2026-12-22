@@ -2,7 +2,7 @@ use std::ffi::{c_char, c_void, CStr};
 use std::process::Command;
 use std::ptr;
 
-use sber_whisper_core::{FocusedInput, MonitorBounds, ScreenRect};
+use sber_whisper_core::{estimate_single_line_caret_rect, FocusedInput, MonitorBounds, ScreenRect};
 use tauri::WebviewWindow;
 
 use super::{AccessibilityStatus, FocusSample};
@@ -19,6 +19,14 @@ const K_AX_ERROR_SUCCESS: i32 = 0;
 const K_AX_VALUE_TYPE_CGPOINT: i32 = 1;
 const K_AX_VALUE_TYPE_CGSIZE: i32 = 2;
 const K_AX_VALUE_TYPE_CGRECT: i32 = 3;
+const K_AX_VALUE_TYPE_CFRANGE: i32 = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CFRange {
+    location: isize,
+    length: isize,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -100,6 +108,7 @@ extern "C" {
         settable: *mut u8,
     ) -> i32;
     fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> i32;
+    fn AXValueCreate(value_type: i32, value_ptr: *const c_void) -> AXValueRef;
     fn AXValueGetValue(value: AXValueRef, value_type: i32, value_ptr: *mut c_void) -> bool;
 }
 
@@ -162,7 +171,7 @@ fn cf_string_to_rust(cf: CFTypeRef) -> Option<String> {
     if cf.is_null() || unsafe { CFGetTypeID(cf) != CFStringGetTypeID() } {
         return None;
     }
-    let mut buf = [0 as c_char; 512];
+    let mut buf = [0 as c_char; 2048];
     let ok = unsafe {
         CFStringGetCString(
             cf,
@@ -237,6 +246,36 @@ pub fn check_accessibility_status() -> AccessibilityStatus {
             "Enable Sber Whisper in System Settings → Privacy & Security → Accessibility."
                 .to_string()
         },
+    }
+}
+
+pub fn activate_application() {
+    unsafe {
+        let class = objc_getClass(b"NSApplication\0".as_ptr() as *const c_char);
+        let sel_shared = sel_registerName(b"sharedApplication\0".as_ptr() as *const c_char);
+        let send_obj: extern "C" fn(*const c_void, *const c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let app = send_obj(class, sel_shared);
+        if app.is_null() {
+            return;
+        }
+
+        let sel_responds =
+            sel_registerName(b"respondsToSelector:\0".as_ptr() as *const c_char);
+        let sel_activate = sel_registerName(b"activate\0".as_ptr() as *const c_char);
+        let responds: extern "C" fn(*mut c_void, *const c_void, *const c_void) -> i8 =
+            std::mem::transmute(objc_msgSend as *const ());
+        if responds(app, sel_responds, sel_activate) != 0 {
+            let send_void: extern "C" fn(*mut c_void, *const c_void) =
+                std::mem::transmute(objc_msgSend as *const ());
+            send_void(app, sel_activate);
+        }
+
+        let sel_ignoring =
+            sel_registerName(b"activateIgnoringOtherApps:\0".as_ptr() as *const c_char);
+        let send_bool: extern "C" fn(*mut c_void, *const c_void, i8) =
+            std::mem::transmute(objc_msgSend as *const ());
+        send_bool(app, sel_ignoring, 1);
     }
 }
 
@@ -387,20 +426,21 @@ impl FocusPoller {
             y: origin.y + size.height / 2.0,
         };
         let monitor = monitor_bounds_at(center);
+        let input_rect = ScreenRect {
+            x: origin.x.round() as i32,
+            y: origin.y.round() as i32,
+            width: size.width.round() as i32,
+            height: size.height.round() as i32,
+        };
         let caret = if is_editable && !is_password {
-            copy_caret_rect(focused.as_ptr())
+            copy_caret_rect(focused.as_ptr(), input_rect, &role)
         } else {
             None
         };
 
         Some(FocusSample {
             input: FocusedInput {
-                rect: ScreenRect {
-                    x: origin.x.round() as i32,
-                    y: origin.y.round() as i32,
-                    width: size.width.round() as i32,
-                    height: size.height.round() as i32,
-                },
+                rect: input_rect,
                 caret,
                 app_name,
                 pid: pid.max(0) as u32,
@@ -413,15 +453,44 @@ impl FocusPoller {
     }
 }
 
-fn copy_caret_rect(element: AXUIElementRef) -> Option<ScreenRect> {
-    let selected_range = copy_attr(element, "AXSelectedTextRange")?;
+fn is_usable_ax_rect(rect: CGRect, input_rect: ScreenRect, reject_wide: bool) -> bool {
+    if !rect.origin.x.is_finite()
+        || !rect.origin.y.is_finite()
+        || !rect.size.width.is_finite()
+        || !rect.size.height.is_finite()
+        || rect.size.height < 1.0
+        || rect.size.width < 0.0
+    {
+        return false;
+    }
+    if rect.origin.x == 0.0 && rect.origin.y == 0.0 && (input_rect.x > 64 || input_rect.y > 64) {
+        return false;
+    }
+    if reject_wide && rect.size.width > 40.0 {
+        return false;
+    }
+    let pad = 48.0;
+    let in_x = rect.origin.x >= input_rect.x as f64 - pad
+        && rect.origin.x <= (input_rect.x + input_rect.width) as f64 + pad;
+    let in_y = rect.origin.y >= input_rect.y as f64 - pad
+        && rect.origin.y <= (input_rect.y + input_rect.height) as f64 + pad;
+    in_x && in_y
+}
+
+fn bounds_for_cf_range(element: AXUIElementRef, range: CFRange) -> Option<CGRect> {
+    let range_val = CfGuard::new(unsafe {
+        AXValueCreate(
+            K_AX_VALUE_TYPE_CFRANGE,
+            &range as *const CFRange as *const c_void,
+        )
+    })?;
     let attr_name = make_cf_string("AXBoundsForRange")?;
     let mut raw: CFTypeRef = ptr::null();
     let err = unsafe {
         AXUIElementCopyParameterizedAttributeValue(
             element,
             attr_name.as_ptr(),
-            selected_range.as_ptr(),
+            range_val.as_ptr(),
             &mut raw,
         )
     };
@@ -437,13 +506,173 @@ fn copy_caret_rect(element: AXUIElementRef) -> Option<ScreenRect> {
             &mut rect as *mut CGRect as *mut c_void,
         )
     };
-    if !ok || rect.size.height < 1.0 {
+    ok.then_some(rect)
+}
+
+fn copy_string_for_cf_range(element: AXUIElementRef, range: CFRange) -> Option<String> {
+    let range_val = CfGuard::new(unsafe {
+        AXValueCreate(
+            K_AX_VALUE_TYPE_CFRANGE,
+            &range as *const CFRange as *const c_void,
+        )
+    })?;
+    let attr_name = make_cf_string("AXStringForRange")?;
+    let mut raw: CFTypeRef = ptr::null();
+    let err = unsafe {
+        AXUIElementCopyParameterizedAttributeValue(
+            element,
+            attr_name.as_ptr(),
+            range_val.as_ptr(),
+            &mut raw,
+        )
+    };
+    if err != K_AX_ERROR_SUCCESS {
         return None;
     }
-    Some(ScreenRect {
-        x: (rect.origin.x + rect.size.width).round() as i32,
+    let val = CfGuard::new(raw)?;
+    cf_string_to_rust(val.as_ptr())
+}
+
+fn slice_utf16_prefix(s: &str, max_units: usize) -> String {
+    let mut units = 0;
+    let mut end_byte = 0;
+    for (idx, ch) in s.char_indices() {
+        let len = ch.len_utf16();
+        if units + len > max_units {
+            break;
+        }
+        units += len;
+        end_byte = idx + ch.len_utf8();
+    }
+    s[..end_byte].to_string()
+}
+
+fn to_caret_screen_rect(rect: CGRect, use_right_edge: bool) -> ScreenRect {
+    let x = if use_right_edge {
+        rect.origin.x + rect.size.width
+    } else {
+        rect.origin.x
+    };
+    ScreenRect {
+        x: x.round() as i32,
         y: rect.origin.y.round() as i32,
         width: 2,
         height: rect.size.height.max(20.0).round() as i32,
-    })
+    }
+}
+
+fn copy_caret_rect(
+    element: AXUIElementRef,
+    input_rect: ScreenRect,
+    role: &str,
+) -> Option<ScreenRect> {
+    // 1. Точные координаты через AXSelectedTextRange -> AXBoundsForRange
+    // (с фолбэком на соседний символ для свёрнутых диапазонов length=0).
+    let selected_range = copy_attr(element, "AXSelectedTextRange").and_then(|val| {
+        let mut range = CFRange::default();
+        let ok = unsafe {
+            AXValueGetValue(
+                val.as_ptr(),
+                K_AX_VALUE_TYPE_CFRANGE,
+                &mut range as *mut CFRange as *mut c_void,
+            )
+        };
+        ok.then_some(range)
+    });
+
+    if let Some(range) = selected_range {
+        if let Some(rect) = bounds_for_cf_range(element, range) {
+            if is_usable_ax_rect(rect, input_rect, range.length == 0) {
+                return Some(to_caret_screen_rect(rect, true));
+            }
+        }
+
+        let caret_end = (range.location + range.length).max(0);
+        if caret_end > 0 {
+            let prev = CFRange {
+                location: caret_end - 1,
+                length: 1,
+            };
+            if let Some(rect) = bounds_for_cf_range(element, prev) {
+                if is_usable_ax_rect(rect, input_rect, false) {
+                    return Some(to_caret_screen_rect(rect, true));
+                }
+            }
+        } else {
+            let first = CFRange {
+                location: 0,
+                length: 1,
+            };
+            if let Some(rect) = bounds_for_cf_range(element, first) {
+                if is_usable_ax_rect(rect, input_rect, false) {
+                    return Some(to_caret_screen_rect(rect, false));
+                }
+            }
+        }
+    }
+
+    // 2. WebKit / Chromium / Electron часто отдают каретку только через TextMarkerRange.
+    if let Some(marker_range) = copy_attr(element, "AXSelectedTextMarkerRange") {
+        if let Some(attr_name) = make_cf_string("AXBoundsForTextMarkerRange") {
+            let mut raw: CFTypeRef = ptr::null();
+            let err = unsafe {
+                AXUIElementCopyParameterizedAttributeValue(
+                    element,
+                    attr_name.as_ptr(),
+                    marker_range.as_ptr(),
+                    &mut raw,
+                )
+            };
+            if err == K_AX_ERROR_SUCCESS {
+                if let Some(bounds_val) = CfGuard::new(raw) {
+                    let mut rect = CGRect::default();
+                    let ok = unsafe {
+                        AXValueGetValue(
+                            bounds_val.as_ptr(),
+                            K_AX_VALUE_TYPE_CGRECT,
+                            &mut rect as *mut CGRect as *mut c_void,
+                        )
+                    };
+                    let has_selection = copy_string_attr(element, "AXSelectedText")
+                        .is_some_and(|s| !s.is_empty());
+                    if ok && is_usable_ax_rect(rect, input_rect, !has_selection) {
+                        return Some(to_caret_screen_rect(rect, true));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Однострочные поля без AXBoundsForRange (например, адресная строка Chrome):
+    // оцениваем позицию каретки по тексту до индекса курсора, чтобы кнопка не улетала в правый край.
+    let is_single_line = matches!(role, "AXTextField" | "AXSearchField" | "AXComboBox")
+        || input_rect.height <= 60;
+    if is_single_line {
+        let text_before = if let Some(range) = selected_range {
+            let end_utf16 = (range.location + range.length).max(0) as usize;
+            if end_utf16 == 0 {
+                Some(String::new())
+            } else {
+                copy_string_for_cf_range(
+                    element,
+                    CFRange {
+                        location: 0,
+                        length: end_utf16.min(256) as isize,
+                    },
+                )
+                .or_else(|| {
+                    copy_string_attr(element, "AXValue")
+                        .map(|v| slice_utf16_prefix(&v, end_utf16))
+                })
+            }
+        } else {
+            copy_string_attr(element, "AXValue")
+        };
+
+        if let Some(prefix) = text_before {
+            return estimate_single_line_caret_rect(input_rect, &prefix, 1.0);
+        }
+    }
+
+    None
 }
