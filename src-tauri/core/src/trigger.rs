@@ -1,12 +1,22 @@
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 
-const DEFAULT_BADGE_SIZE: i32 = 44;
-const INPUT_GAP: i32 = 6;
-const CARET_GAP: i32 = 8;
-const MONITOR_MARGIN: i32 = 8;
+// Размер окна кнопки в покое: видимый круг 24px и поля по 4px под тень.
+pub const BUTTON_SIZE: i32 = 32;
+const SINGLE_LINE_MAX_HEIGHT: i32 = 60;
+const SINGLE_LINE_INSET: i32 = 4;
+// В многострочных полях у правого края бывает полоса прокрутки.
+const MULTI_LINE_INSET: i32 = 12;
+const MIN_WIDTH_FOR_INNER_BUTTON: i32 = 120;
+const OUTER_GAP: i32 = 2;
+const MONITOR_MARGIN: i32 = 4;
 const MIN_INPUT_WIDTH: i32 = 24;
 const MIN_INPUT_HEIGHT: i32 = 12;
-const MIN_CARET_HEIGHT: i32 = 1;
+const SAME_FIELD_TOLERANCE: i32 = 8;
+
+const APPEAR_DELAY: Duration = Duration::from_millis(150);
+const TYPING_PAUSE: Duration = Duration::from_millis(1000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenRect {
@@ -16,82 +26,86 @@ pub struct ScreenRect {
     pub height: i32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MonitorBounds {
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
-}
+pub type MonitorBounds = ScreenRect;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FocusedInput {
     pub rect: ScreenRect,
-    #[serde(default)]
-    pub caret: Option<ScreenRect>,
+    // Непрозрачная метка положения курсора: изменилась — значит, пользователь печатает.
+    pub cursor: Option<(i64, i64)>,
     pub app_name: String,
     pub pid: u32,
     pub is_editable: bool,
     pub is_password: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+// Кнопка привязана правым краем: при записи она растёт влево и остаётся под курсором мыши.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ButtonAnchor {
+    pub right: i32,
+    pub center_y: i32,
+}
+
+impl ButtonAnchor {
+    pub fn frame(self, width: i32, height: i32) -> ScreenRect {
+        ScreenRect {
+            x: self.right - width,
+            y: self.center_y - height / 2,
+            width,
+            height,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum TriggerDecision {
-    Show { x: i32, y: i32, app_name: String },
+    Show {
+        anchor: ButtonAnchor,
+        scale: f64,
+        app_name: String,
+    },
     Hide,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FocusKey {
+#[derive(Debug, Clone)]
+struct TrackedField {
     pid: u32,
-    app_name: String,
-    // Квантизация координат на 8px не сбрасывает dismiss из-за дрожания вёрстки на пару пикселей.
-    x_bucket: i32,
-    y_bucket: i32,
-    w_bucket: i32,
-    h_bucket: i32,
+    rect: ScreenRect,
+    cursor: Option<(i64, i64)>,
+    visible_from: Instant,
+    dismissed: bool,
 }
 
-impl FocusKey {
-    fn from_input(input: &FocusedInput, scale: f64) -> Self {
-        let bucket = (8.0 * scale).round().max(1.0) as i32;
-        Self {
-            pid: input.pid,
-            app_name: normalize_app_name(&input.app_name),
-            x_bucket: input.rect.x / bucket,
-            y_bucket: input.rect.y / bucket,
-            w_bucket: input.rect.width / bucket,
-            h_bucket: input.rect.height / bucket,
-        }
+impl TrackedField {
+    // Поле чата растёт вверх по мере набора, поэтому смена высоты не делает его другим полем.
+    fn is_same_field(&self, input: &FocusedInput) -> bool {
+        let close = |a: i32, b: i32| (a - b).abs() <= SAME_FIELD_TOLERANCE;
+        self.pid == input.pid
+            && close(self.rect.x, input.rect.x)
+            && close(self.rect.width, input.rect.width)
+            && (close(self.rect.y, input.rect.y) || !close(self.rect.height, input.rect.height))
     }
 }
 
 pub struct InputTriggerController {
     self_pid: u32,
-    badge_size: i32,
     enabled: bool,
     ignored_apps: Vec<String>,
-    last_target: Option<FocusKey>,
-    dismissed_target: Option<FocusKey>,
-    last_shown: Option<(i32, i32, String)>,
+    field: Option<TrackedField>,
+    last_shown: Option<TriggerDecision>,
+    hold_until: Option<Instant>,
 }
 
 impl InputTriggerController {
     pub fn new(self_pid: u32) -> Self {
         Self {
             self_pid,
-            badge_size: DEFAULT_BADGE_SIZE,
             enabled: true,
             ignored_apps: Vec::new(),
-            last_target: None,
-            dismissed_target: None,
+            field: None,
             last_shown: None,
+            hold_until: None,
         }
-    }
-
-    pub fn with_badge_size(mut self, badge_size: i32) -> Self {
-        self.badge_size = badge_size.max(16);
-        self
     }
 
     pub fn update_config(&mut self, enabled: bool, ignored_apps: &[String]) {
@@ -101,673 +115,411 @@ impl InputTriggerController {
             .map(|s| normalize_app_name(s))
             .filter(|s| !s.is_empty())
             .collect();
-        if !enabled {
-            self.last_target = None;
-            self.dismissed_target = None;
-            self.last_shown = None;
-        }
     }
 
     pub fn dismiss_current(&mut self) {
-        if let Some(target) = self.last_target.clone() {
-            self.dismissed_target = Some(target);
+        if let Some(field) = self.field.as_mut() {
+            field.dismissed = true;
         }
         self.last_shown = None;
+        self.hold_until = None;
+    }
+
+    // Держит кнопку на месте, чтобы пользователь успел увидеть результат диктовки.
+    pub fn hold(&mut self, until: Instant) {
+        self.hold_until = Some(until);
     }
 
     pub fn evaluate(
         &mut self,
         input: Option<&FocusedInput>,
         monitor: Option<MonitorBounds>,
-        dictation_active: bool,
-    ) -> TriggerDecision {
-        self.evaluate_with_scale(input, monitor, dictation_active, 1.0)
-    }
-
-    pub fn evaluate_with_scale(
-        &mut self,
-        input: Option<&FocusedInput>,
-        monitor: Option<MonitorBounds>,
-        dictation_active: bool,
         scale: f64,
+        now: Instant,
     ) -> TriggerDecision {
-        if !self.enabled {
-            self.last_shown = None;
-            return TriggerDecision::Hide;
-        }
-
-        // Во время диктовки держим кнопку на месте, чтобы она работала как кнопка Stop.
-        if dictation_active {
-            if let Some((x, y, app_name)) = self.last_shown.clone() {
-                return TriggerDecision::Show { x, y, app_name };
+        if self.enabled && self.hold_until.is_some_and(|until| now < until) {
+            if let Some(shown) = self.last_shown.clone() {
+                return shown;
             }
-            return TriggerDecision::Hide;
         }
+        self.hold_until = None;
 
-        let Some(input) = input else {
-            self.last_target = None;
-            self.dismissed_target = None;
-            self.last_shown = None;
-            return TriggerDecision::Hide;
+        let decision = match input {
+            Some(input) if self.enabled && self.accepts(input, scale) => {
+                self.track(input, now);
+                match &self.field {
+                    Some(field) if !field.dismissed && now >= field.visible_from => {
+                        TriggerDecision::Show {
+                            anchor: place_button(input.rect, monitor, scale),
+                            scale,
+                            app_name: input.app_name.clone(),
+                        }
+                    }
+                    _ => TriggerDecision::Hide,
+                }
+            }
+            _ => {
+                self.field = None;
+                TriggerDecision::Hide
+            }
         };
+        self.last_shown = (decision != TriggerDecision::Hide).then(|| decision.clone());
+        decision
+    }
 
-        let scale = if scale.is_finite() && scale > 0.0 {
-            scale
-        } else {
-            1.0
-        };
-        let min_width = (MIN_INPUT_WIDTH as f64 * scale).round() as i32;
-        let min_height = (MIN_INPUT_HEIGHT as f64 * scale).round() as i32;
+    fn accepts(&self, input: &FocusedInput, scale: f64) -> bool {
+        input.is_editable
+            && !input.is_password
+            && input.pid != self.self_pid
+            && input.rect.width >= scaled(MIN_INPUT_WIDTH, scale)
+            && input.rect.height >= scaled(MIN_INPUT_HEIGHT, scale)
+            && !self
+                .ignored_apps
+                .contains(&normalize_app_name(&input.app_name))
+    }
 
-        if !input.is_editable
-            || input.is_password
-            || input.pid == self.self_pid
-            || input.rect.width < min_width
-            || input.rect.height < min_height
-            || self.is_app_ignored(&input.app_name)
+    fn track(&mut self, input: &FocusedInput, now: Instant) {
+        match self
+            .field
+            .as_mut()
+            .filter(|field| field.is_same_field(input))
         {
-            self.last_target = None;
-            self.dismissed_target = None;
-            self.last_shown = None;
-            return TriggerDecision::Hide;
-        }
-
-        let key = FocusKey::from_input(input, scale);
-
-        // Переход на другое поле ввода снимает предыдущий dismiss.
-        if self.dismissed_target.as_ref() != Some(&key) {
-            self.dismissed_target = None;
-        }
-
-        self.last_target = Some(key.clone());
-
-        if self.dismissed_target.as_ref() == Some(&key) {
-            self.last_shown = None;
-            return TriggerDecision::Hide;
-        }
-
-        let badge_size = (self.badge_size as f64 * scale).round() as i32;
-        let gap = (INPUT_GAP as f64 * scale).round() as i32;
-        let caret_gap = (CARET_GAP as f64 * scale).round() as i32;
-        let margin = (MONITOR_MARGIN as f64 * scale).round() as i32;
-        let min_caret_height = (MIN_CARET_HEIGHT as f64 * scale).round() as i32;
-
-        // Если ОС отдала позицию текстовой каретки, ставим иконку прямо рядом с ней.
-        let valid_caret = input
-            .caret
-            .filter(|c| is_caret_usable(*c, input.rect, min_caret_height, scale));
-        let (x, y) = if let Some(caret) = valid_caret {
-            compute_caret_badge_position(caret, monitor, badge_size, caret_gap, margin)
-        } else {
-            compute_badge_position(input.rect, monitor, badge_size, gap, margin)
-        };
-        self.last_shown = Some((x, y, input.app_name.clone()));
-        TriggerDecision::Show {
-            x,
-            y,
-            app_name: input.app_name.clone(),
+            Some(field) => {
+                if field.cursor != input.cursor {
+                    field.visible_from = now + TYPING_PAUSE;
+                } else if field.rect != input.rect {
+                    field.visible_from = field.visible_from.max(now + APPEAR_DELAY);
+                }
+                field.rect = input.rect;
+                field.cursor = input.cursor;
+            }
+            None => {
+                self.field = Some(TrackedField {
+                    pid: input.pid,
+                    rect: input.rect,
+                    cursor: input.cursor,
+                    visible_from: now + APPEAR_DELAY,
+                    dismissed: false,
+                });
+            }
         }
     }
+}
 
-    fn is_app_ignored(&self, app_name: &str) -> bool {
-        let normalized = normalize_app_name(app_name);
-        if normalized.is_empty() {
-            return false;
-        }
-        self.ignored_apps.iter().any(|ignored| ignored == &normalized)
-    }
+fn scaled(value: i32, scale: f64) -> i32 {
+    (value as f64 * scale).round() as i32
 }
 
 fn normalize_app_name(raw: &str) -> String {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    trimmed
-        .strip_suffix(".exe")
-        .or_else(|| trimmed.strip_suffix(".app"))
-        .unwrap_or(&trimmed)
+    let name = raw.trim().to_lowercase();
+    name.strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".app"))
+        .unwrap_or(&name)
         .to_string()
 }
 
-// Оценивает позицию каретки в однострочном поле по тексту до курсора,
-// когда ОС не отдаёт прямоугольник каретки (например, адресная строка Chrome).
-pub fn estimate_single_line_caret_rect(
-    input_rect: ScreenRect,
-    text_before_caret: &str,
-    scale: f64,
-) -> Option<ScreenRect> {
-    let scale = if scale.is_finite() && scale > 0.0 {
-        scale
+fn place_button(rect: ScreenRect, monitor: Option<MonitorBounds>, scale: f64) -> ButtonAnchor {
+    let size = scaled(BUTTON_SIZE, scale);
+    let right_edge = rect.x + rect.width;
+    let is_single_line = rect.height <= scaled(SINGLE_LINE_MAX_HEIGHT, scale);
+
+    let (right, center_y) = if rect.width < scaled(MIN_WIDTH_FOR_INNER_BUTTON, scale) {
+        // В узком поле кнопка закрыла бы текст, поэтому ставим её снаружи.
+        (
+            right_edge + scaled(OUTER_GAP, scale) + size,
+            rect.y + rect.height / 2,
+        )
+    } else if is_single_line {
+        (
+            right_edge - scaled(SINGLE_LINE_INSET, scale),
+            rect.y + rect.height / 2,
+        )
     } else {
-        1.0
+        let inset = scaled(MULTI_LINE_INSET, scale);
+        (right_edge - inset, rect.y + rect.height - inset - size / 2)
     };
-    let max_single_line_h = (64.0 * scale).round() as i32;
-    let min_w = (40.0 * scale).round() as i32;
-    if input_rect.height <= 0 || input_rect.height > max_single_line_h || input_rect.width < min_w {
-        return None;
-    }
-
-    let current_line = text_before_caret
-        .rsplit(['\n', '\r'])
-        .next()
-        .unwrap_or("");
-    let font_px = (input_rect.height as f64 * 0.56).clamp(12.0 * scale, 20.0 * scale);
-    let text_width: f64 = current_line
-        .chars()
-        .map(|c| {
-            let factor = if matches!(
-                c,
-                ' ' | '.'
-                    | ','
-                    | ':'
-                    | ';'
-                    | '!'
-                    | '|'
-                    | 'i'
-                    | 'l'
-                    | 'I'
-                    | '1'
-                    | 't'
-                    | 'f'
-                    | 'r'
-                    | 'j'
-                    | '/'
-                    | '\\'
-                    | '-'
-                    | '('
-                    | ')'
-                    | '['
-                    | ']'
-                    | '\''
-                    | '`'
-            ) {
-                0.34
-            } else if matches!(
-                c,
-                'm' | 'w'
-                    | 'M'
-                    | 'W'
-                    | 'ж'
-                    | 'Ж'
-                    | 'ш'
-                    | 'Ш'
-                    | 'щ'
-                    | 'Щ'
-                    | 'ю'
-                    | 'Ю'
-                    | 'ф'
-                    | 'Ф'
-                    | 'ы'
-                    | 'Ы'
-                    | '@'
-                    | '%'
-                    | '#'
-                    | '—'
-            ) || (c as u32) >= 0x2E80
-            {
-                0.78
-            } else if c.is_uppercase() || c.is_ascii_digit() {
-                0.62
-            } else {
-                0.56
-            };
-            font_px * factor
-        })
-        .sum();
-
-    let left_inset = (6.0 * scale).round() as i32;
-    let right_margin = (4.0 * scale).round() as i32;
-    let max_x = (input_rect.x + input_rect.width - right_margin).max(input_rect.x);
-    let caret_x = (input_rect.x + left_inset + text_width.round() as i32).clamp(input_rect.x, max_x);
-
-    Some(ScreenRect {
-        x: caret_x,
-        y: input_rect.y,
-        width: 2,
-        height: input_rect.height.max((20.0 * scale).round() as i32),
-    })
-}
-
-fn is_caret_usable(caret: ScreenRect, input_rect: ScreenRect, min_height: i32, scale: f64) -> bool {
-    if caret.height < min_height || caret.width < 0 {
-        return false;
-    }
-    // Отбрасываем мусорные нулевые координаты (0,0) и каретку, ушедшую далеко за пределы поля.
-    if caret.x == 0 && caret.y == 0 && (input_rect.x > 64 || input_rect.y > 64) {
-        return false;
-    }
-    let pad = (48.0 * scale).round() as i32;
-    let in_x = caret.x >= input_rect.x - pad && caret.x <= input_rect.x + input_rect.width + pad;
-    let in_y = caret.y >= input_rect.y - pad && caret.y <= input_rect.y + input_rect.height + pad;
-    in_x && in_y
-}
-
-fn compute_caret_badge_position(
-    caret: ScreenRect,
-    monitor: Option<MonitorBounds>,
-    badge_size: i32,
-    gap: i32,
-    margin: i32,
-) -> (i32, i32) {
-    let right_x = caret.x + caret.width.max(1) + gap;
-    let center_y = caret.y + (caret.height - badge_size) / 2;
 
     let Some(mon) = monitor else {
-        return (right_x, center_y);
+        return ButtonAnchor { right, center_y };
     };
-
-    let min_x = mon.x + margin;
-    let max_x = (mon.x + mon.width - badge_size - margin).max(min_x);
-    let min_y = mon.y + margin;
-    let max_y = (mon.y + mon.height - badge_size - margin).max(min_y);
-
-    let x = if right_x <= max_x {
-        right_x
-    } else {
-        caret.x - badge_size - gap
-    };
-
-    (x.clamp(min_x, max_x), center_y.clamp(min_y, max_y))
-}
-
-fn compute_badge_position(
-    rect: ScreenRect,
-    monitor: Option<MonitorBounds>,
-    badge_size: i32,
-    gap: i32,
-    margin: i32,
-) -> (i32, i32) {
-    let right_x = rect.x + rect.width + gap;
-    let center_y = rect.y + (rect.height - badge_size) / 2;
-
-    let Some(mon) = monitor else {
-        return (right_x, center_y);
-    };
-
-    let min_x = mon.x + margin;
-    let max_x = (mon.x + mon.width - badge_size - margin).max(min_x);
-    let min_y = mon.y + margin;
-    let max_y = (mon.y + mon.height - badge_size - margin).max(min_y);
-
-    let x = if right_x <= max_x {
-        right_x
-    } else {
-        let left_x = rect.x - badge_size - gap;
-        if left_x >= min_x {
-            left_x
-        } else {
-            // Если поле растянуто на всю ширину экрана, прижимаем кнопку внутрь его правого края.
-            rect.x + rect.width - badge_size - gap
-        }
-    };
-
-    (x.clamp(min_x, max_x), center_y.clamp(min_y, max_y))
+    let margin = scaled(MONITOR_MARGIN, scale);
+    let min_right = mon.x + margin + size;
+    let max_right = (mon.x + mon.width - margin).max(min_right);
+    let min_center = mon.y + margin + size / 2;
+    let max_center = (mon.y + mon.height - margin - size / 2).max(min_center);
+    ButtonAnchor {
+        right: right.clamp(min_right, max_right),
+        center_y: center_y.clamp(min_center, max_center),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_input() -> FocusedInput {
+    const HD_MONITOR: MonitorBounds = ScreenRect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1040,
+    };
+
+    // Воспроизводит опрос фокуса раз в 100 мс с управляемыми часами.
+    struct Desktop {
+        ctrl: InputTriggerController,
+        now: Instant,
+        monitor: MonitorBounds,
+        scale: f64,
+    }
+
+    impl Desktop {
+        fn new() -> Self {
+            Self {
+                ctrl: InputTriggerController::new(1000),
+                now: Instant::now(),
+                monitor: HD_MONITOR,
+                scale: 1.0,
+            }
+        }
+
+        fn poll(&mut self, input: Option<&FocusedInput>) -> TriggerDecision {
+            self.now += Duration::from_millis(100);
+            self.ctrl
+                .evaluate(input, Some(self.monitor), self.scale, self.now)
+        }
+
+        fn poll_for(&mut self, input: Option<&FocusedInput>, ms: u64) -> TriggerDecision {
+            let mut last = TriggerDecision::Hide;
+            for _ in 0..ms / 100 {
+                last = self.poll(input);
+            }
+            last
+        }
+
+        fn anchor_after_settling(&mut self, input: &FocusedInput) -> ButtonAnchor {
+            match self.poll_for(Some(input), 300) {
+                TriggerDecision::Show { anchor, .. } => anchor,
+                TriggerDecision::Hide => panic!("button is hidden for {input:?}"),
+            }
+        }
+    }
+
+    fn field(x: i32, y: i32, width: i32, height: i32) -> FocusedInput {
         FocusedInput {
             rect: ScreenRect {
-                x: 200,
-                y: 300,
-                width: 400,
-                height: 36,
+                x,
+                y,
+                width,
+                height,
             },
-            caret: None,
-            app_name: "Chrome.exe".to_string(),
+            cursor: Some((0, 0)),
+            app_name: "Google Chrome".to_string(),
             pid: 4242,
             is_editable: true,
             is_password: false,
         }
     }
 
-    fn hd_monitor() -> MonitorBounds {
-        MonitorBounds {
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1040,
-        }
-    }
-
     #[test]
-    fn places_badge_beside_right_edge_vertically_centered() {
-        let mut ctrl = InputTriggerController::new(1000);
-        let input = sample_input();
+    fn button_docks_inside_the_field_and_grows_left_while_recording() {
+        let mut desktop = Desktop::new();
 
-        let decision = ctrl.evaluate(Some(&input), Some(hd_monitor()), false);
+        // Строка поиска: справа по центру.
+        let search = desktop.anchor_after_settling(&field(200, 300, 400, 36));
         assert_eq!(
-            decision,
-            TriggerDecision::Show {
-                x: 606, // 200 + 400 + 6
-                y: 296, // 300 + (36 - 44) / 2
-                app_name: "Chrome.exe".to_string(),
+            search,
+            ButtonAnchor {
+                right: 596,
+                center_y: 318
+            }
+        );
+        // Капсула записи шире, но её правый край стоит на том же месте.
+        assert_eq!(
+            search.frame(BUTTON_SIZE, BUTTON_SIZE),
+            ScreenRect {
+                x: 564,
+                y: 302,
+                width: 32,
+                height: 32
+            }
+        );
+        assert_eq!(search.frame(124, BUTTON_SIZE).x, 472);
+
+        // Письмо: правый нижний угол, левее полосы прокрутки.
+        assert_eq!(
+            desktop.anchor_after_settling(&field(200, 400, 600, 240)),
+            ButtonAnchor {
+                right: 788,
+                center_y: 612
+            }
+        );
+
+        // Узкая ячейка: снаружи, чтобы не закрывать текст.
+        assert_eq!(
+            desktop.anchor_after_settling(&field(200, 700, 80, 24)),
+            ButtonAnchor {
+                right: 314,
+                center_y: 712
             }
         );
     }
 
     #[test]
-    fn estimates_caret_near_text_in_wide_single_line_input() {
-        let omnibox = ScreenRect {
-            x: 284,
-            y: 49,
-            width: 1141,
-            height: 24,
-        };
-
-        let empty_caret = estimate_single_line_caret_rect(omnibox, "", 1.0).unwrap();
-        assert_eq!(empty_caret.x, 290);
-        assert_eq!(empty_caret.y, 49);
-
-        let short_caret = estimate_single_line_caret_rect(omnibox, "фывфыв", 1.0).unwrap();
-        assert!(
-            short_caret.x > 330 && short_caret.x < 370,
-            "unexpected short caret x={}",
-            short_caret.x
-        );
-
-        let long_url = "https://example.com/".repeat(20);
-        let clamped_caret = estimate_single_line_caret_rect(omnibox, &long_url, 1.0).unwrap();
-        assert_eq!(clamped_caret.x, 284 + 1141 - 4);
-
-        let tall_editor = ScreenRect {
-            x: 100,
-            y: 100,
-            width: 900,
-            height: 300,
-        };
-        assert!(estimate_single_line_caret_rect(tall_editor, "hello", 1.0).is_none());
-    }
-
-    #[test]
-    fn filters_password_non_editable_self_pid_and_tiny_rects() {
-        let mut ctrl = InputTriggerController::new(4242);
-        let mon = Some(hd_monitor());
-
-        // Собственный PID
+    fn button_stays_on_screen_for_edge_fields_and_other_monitors() {
+        let mut desktop = Desktop::new();
         assert_eq!(
-            ctrl.evaluate(Some(&sample_input()), mon, false),
-            TriggerDecision::Hide
-        );
-
-        let mut ctrl = InputTriggerController::new(1000);
-
-        let mut pwd = sample_input();
-        pwd.is_password = true;
-        assert_eq!(ctrl.evaluate(Some(&pwd), mon, false), TriggerDecision::Hide);
-
-        let mut ro = sample_input();
-        ro.is_editable = false;
-        assert_eq!(ctrl.evaluate(Some(&ro), mon, false), TriggerDecision::Hide);
-
-        let mut tiny = sample_input();
-        tiny.rect.width = 20;
-        assert_eq!(
-            ctrl.evaluate(Some(&tiny), mon, false),
-            TriggerDecision::Hide
-        );
-
-        let mut thin = sample_input();
-        thin.rect.height = 10;
-        assert_eq!(
-            ctrl.evaluate(Some(&thin), mon, false),
-            TriggerDecision::Hide
-        );
-    }
-
-    #[test]
-    fn filters_ignored_apps_case_insensitively_and_without_extension() {
-        let mut ctrl = InputTriggerController::new(1000);
-        ctrl.update_config(true, &["1Password".to_string(), "chrome".to_string()]);
-
-        let input = sample_input(); // "Chrome.exe"
-        assert_eq!(
-            ctrl.evaluate(Some(&input), Some(hd_monitor()), false),
-            TriggerDecision::Hide
-        );
-
-        let mut notes = sample_input();
-        notes.app_name = "Notes.app".to_string();
-        assert!(matches!(
-            ctrl.evaluate(Some(&notes), Some(hd_monitor()), false),
-            TriggerDecision::Show { .. }
-        ));
-    }
-
-    #[test]
-    fn flips_to_left_edge_near_right_monitor_boundary_and_clamps_to_work_area() {
-        let mut ctrl = InputTriggerController::new(1000);
-        let mon = Some(hd_monitor());
-
-        // Поле у правого края монитора (x=1500, w=400 -> right=1900)
-        let mut near_right = sample_input();
-        near_right.rect = ScreenRect {
-            x: 1500,
-            y: 4,
-            width: 400,
-            height: 30,
-        };
-
-        let decision = ctrl.evaluate(Some(&near_right), mon, false);
-        assert_eq!(
-            decision,
-            TriggerDecision::Show {
-                x: 1450, // 1500 - 44 - 6
-                y: 8,    // clamped to MONITOR_MARGIN
-                app_name: "Chrome.exe".to_string(),
+            desktop.anchor_after_settling(&field(1840, 1030, 75, 24)),
+            ButtonAnchor {
+                right: 1916,
+                center_y: 1020
             }
         );
 
-        // Полноэкранный редактор на всю ширину: не влезает ни справа, ни слева — уходит внутрь правого края.
-        let mut fullscreen = sample_input();
-        fullscreen.rect = ScreenRect {
-            x: 0,
-            y: 1020,
-            width: 1920,
-            height: 40,
-        };
-        let decision = ctrl.evaluate(Some(&fullscreen), mon, false);
-        assert_eq!(
-            decision,
-            TriggerDecision::Show {
-                x: 1868, // clamped to 1920 - 44 - 8
-                y: 988,  // clamped to 1040 - 44 - 8
-                app_name: "Chrome.exe".to_string(),
-            }
-        );
-    }
-
-    #[test]
-    fn dismiss_hides_until_focus_moves_to_different_input() {
-        let mut ctrl = InputTriggerController::new(1000);
-        let mon = Some(hd_monitor());
-        let first = sample_input();
-
-        assert!(matches!(
-            ctrl.evaluate(Some(&first), mon, false),
-            TriggerDecision::Show { .. }
-        ));
-
-        ctrl.dismiss_current();
-        assert_eq!(
-            ctrl.evaluate(Some(&first), mon, false),
-            TriggerDecision::Hide
-        );
-
-        // Переход на другое поле возвращает триггер.
-        let mut second = sample_input();
-        second.rect.y = 480;
-        assert!(matches!(
-            ctrl.evaluate(Some(&second), mon, false),
-            TriggerDecision::Show { .. }
-        ));
-    }
-
-    #[test]
-    fn suppresses_only_during_active_dictation_and_stays_visible_while_focused() {
-        let mut ctrl = InputTriggerController::new(1000);
-        let mon = Some(hd_monitor());
-        let input = sample_input();
-
-        // Если диктовку запустили хоткеем без показанного триггера — кнопка не появляется.
-        assert_eq!(
-            ctrl.evaluate(Some(&input), mon, true),
-            TriggerDecision::Hide
-        );
-
-        // Пока фокус в поле ввода, иконка остаётся видимой как мягкое напоминание о диктовке.
-        let shown = ctrl.evaluate(Some(&input), mon, false);
-        assert!(matches!(shown, TriggerDecision::Show { .. }));
-
-        // После старта диктовки кнопка остаётся на месте (заморожена), чтобы превратиться в Stop.
-        assert_eq!(ctrl.evaluate(None, mon, true), shown);
-
-        // Потеря фокуса после окончания диктовки скрывает иконку.
-        assert_eq!(ctrl.evaluate(None, mon, false), TriggerDecision::Hide);
-    }
-
-    #[test]
-    fn handles_secondary_monitor_with_negative_coordinates() {
-        let mut ctrl = InputTriggerController::new(1000);
-        let left_mon = MonitorBounds {
+        desktop.monitor = ScreenRect {
             x: -1920,
             y: 0,
             width: 1920,
             height: 1080,
         };
-        let mut input = sample_input();
-        input.rect = ScreenRect {
-            x: -500,
-            y: 400,
-            width: 300,
-            height: 40,
-        };
-
-        let decision = ctrl.evaluate(Some(&input), Some(left_mon), false);
         assert_eq!(
-            decision,
-            TriggerDecision::Show {
-                x: -194, // -500 + 300 + 6
-                y: 398,  // 400 + (40 - 44) / 2
-                app_name: "Chrome.exe".to_string(),
+            desktop.anchor_after_settling(&field(-500, 400, 300, 40)),
+            ButtonAnchor {
+                right: -204,
+                center_y: 420
             }
         );
-    }
 
-    #[test]
-    fn computes_physical_badge_placement_on_mixed_dpi_secondary_monitor() {
-        let mut ctrl = InputTriggerController::new(1000);
-        // Вторичный 4K-монитор справа от 1080p-монитора с масштабом 150% в физических координатах.
-        let hidpi_mon = MonitorBounds {
+        // Второй монитор Windows с масштабом 150% в физических координатах.
+        desktop.monitor = ScreenRect {
             x: 1920,
             y: 0,
             width: 3840,
             height: 2100,
         };
-        let mut input = sample_input();
-        input.rect = ScreenRect {
-            x: 2100,
-            y: 300,
-            width: 600,
-            height: 54,
-        };
-
-        // scale = 1.5 -> badge_size = 66, gap = 9, margin = 12.
-        let decision = ctrl.evaluate_with_scale(Some(&input), Some(hidpi_mon), false, 1.5);
+        desktop.scale = 1.5;
         assert_eq!(
-            decision,
-            TriggerDecision::Show {
-                x: 2709, // 2100 + 600 + 9
-                y: 294,  // 300 + (54 - 66) / 2
-                app_name: "Chrome.exe".to_string(),
-            }
-        );
-
-        // Поле у правого края 150%-монитора переворачивает бейдж влево и зажимает по масштабированному отступу.
-        let mut near_right = sample_input();
-        near_right.rect = ScreenRect {
-            x: 5200,
-            y: 6,
-            width: 540,
-            height: 45,
-        };
-        let decision = ctrl.evaluate_with_scale(Some(&near_right), Some(hidpi_mon), false, 1.5);
-        assert_eq!(
-            decision,
-            TriggerDecision::Show {
-                x: 5125, // 5200 - 66 - 9
-                y: 12,   // clamped to 0 + 12
-                app_name: "Chrome.exe".to_string(),
+            desktop.anchor_after_settling(&field(2100, 300, 600, 54)),
+            ButtonAnchor {
+                right: 2694,
+                center_y: 327
             }
         );
     }
 
     #[test]
-    fn anchors_badge_beside_caret_inside_large_editor_and_keeps_dismiss_while_typing() {
-        let mut ctrl = InputTriggerController::new(1000);
-        let mon = Some(hd_monitor());
-        let mut editor = sample_input();
-        editor.rect = ScreenRect {
-            x: 100,
-            y: 100,
-            width: 1400,
-            height: 600,
-        };
-        editor.caret = Some(ScreenRect {
-            x: 260,
-            y: 220,
-            width: 2,
-            height: 20,
-        });
+    fn button_hides_while_typing_and_returns_to_the_same_place_after_a_pause() {
+        let mut desktop = Desktop::new();
+        let mut message = field(300, 800, 500, 36);
+        let before = desktop.anchor_after_settling(&message);
 
-        // Бейдж ставится прямо рядом с кареткой (260 + 2 + 8 = 270), а не у правого края 1400px-редактора.
+        for typed in 1..=20 {
+            message.cursor = Some((typed, 0));
+            assert_eq!(desktop.poll(Some(&message)), TriggerDecision::Hide);
+        }
         assert_eq!(
-            ctrl.evaluate(Some(&editor), mon, false),
-            TriggerDecision::Show {
-                x: 270,
-                y: 208, // 220 + (20 - 44) / 2
-                app_name: "Chrome.exe".to_string(),
-            }
+            desktop.poll_for(Some(&message), 900),
+            TriggerDecision::Hide,
+            "short pauses between words must not flash the button"
         );
+        assert_eq!(desktop.anchor_after_settling(&message), before);
 
-        // При правом клике dismiss сохраняется даже когда каретка двигается дальше по строке.
-        ctrl.dismiss_current();
-        editor.caret = Some(ScreenRect {
-            x: 340,
-            y: 220,
-            width: 2,
-            height: 20,
-        });
-        assert_eq!(ctrl.evaluate(Some(&editor), mon, false), TriggerDecision::Hide);
+        // Поле чата выросло вверх от новой строки: это всё ещё набор, а не новое поле.
+        message.rect = ScreenRect {
+            x: 300,
+            y: 780,
+            width: 500,
+            height: 56,
+        };
+        message.cursor = Some((21, 0));
+        assert_eq!(desktop.poll_for(Some(&message), 900), TriggerDecision::Hide);
     }
 
     #[test]
-    fn flips_caret_badge_to_left_near_right_edge() {
-        let mut ctrl = InputTriggerController::new(1000);
-        let mon = Some(hd_monitor());
-        let mut input = sample_input();
-        input.rect = ScreenRect {
-            x: 1200,
-            y: 200,
-            width: 710,
-            height: 40,
-        };
-        input.caret = Some(ScreenRect {
-            x: 1890,
-            y: 210,
-            width: 2,
-            height: 20,
-        });
+    fn button_waits_until_focus_and_window_settle() {
+        let mut desktop = Desktop::new();
+        let mut name = field(200, 100, 400, 36);
+        assert_eq!(desktop.poll(Some(&name)), TriggerDecision::Hide);
+        desktop.anchor_after_settling(&name);
 
-        // Справа от каретки места нет -> бейдж уходит слева от каретки (1890 - 44 - 8 = 1838).
+        // Окно перетаскивают: кнопка не догоняет его рывками, а появляется после остановки.
+        for step in 1..=10 {
+            name.rect.x = 200 + step * 30;
+            assert_eq!(desktop.poll(Some(&name)), TriggerDecision::Hide);
+        }
+        assert_eq!(desktop.anchor_after_settling(&name).right, 896);
+
+        assert_eq!(desktop.poll(None), TriggerDecision::Hide);
+    }
+
+    #[test]
+    fn result_stays_visible_after_insertion_even_though_the_cursor_moved() {
+        let mut desktop = Desktop::new();
+        let mut message = field(300, 800, 500, 36);
+        desktop.anchor_after_settling(&message);
+        let shown = desktop.poll(Some(&message));
+
+        desktop.ctrl.hold(desktop.now + Duration::from_millis(900));
+        message.cursor = Some((48, 0));
+        assert_eq!(desktop.poll_for(Some(&message), 800), shown);
+        assert_eq!(desktop.poll_for(Some(&message), 200), TriggerDecision::Hide);
+
+        // Диктовка с клавиатуры: кнопки не было, удерживать нечего.
+        let mut desktop = Desktop::new();
+        desktop.ctrl.hold(desktop.now + Duration::from_secs(1));
+        assert_eq!(desktop.poll(None), TriggerDecision::Hide);
+    }
+
+    #[test]
+    fn right_click_hides_the_button_until_another_field_is_focused() {
+        let mut desktop = Desktop::new();
+        let mut first = field(200, 300, 400, 36);
+        desktop.anchor_after_settling(&first);
+
+        desktop.ctrl.dismiss_current();
+        first.cursor = Some((12, 0));
+        assert_eq!(desktop.poll_for(Some(&first), 3000), TriggerDecision::Hide);
+
+        desktop.anchor_after_settling(&field(200, 480, 400, 36));
+    }
+
+    #[test]
+    fn button_never_appears_in_passwords_read_only_own_and_ignored_fields() {
+        let mut desktop = Desktop::new();
+        desktop
+            .ctrl
+            .update_config(true, &["1Password".to_string(), "Заметки".to_string()]);
+
+        let mut password = field(200, 300, 400, 36);
+        password.is_password = true;
+        let mut read_only = field(200, 300, 400, 36);
+        read_only.is_editable = false;
+        let mut own_window = field(200, 300, 400, 36);
+        own_window.pid = 1000;
+        let mut ignored_exe = field(200, 300, 400, 36);
+        ignored_exe.app_name = "1password.exe".to_string();
+        let mut ignored_cyrillic = field(200, 300, 400, 36);
+        ignored_cyrillic.app_name = "заметки".to_string();
+
+        for input in [
+            password,
+            read_only,
+            own_window,
+            ignored_exe,
+            ignored_cyrillic,
+            field(200, 300, 20, 36),
+            field(200, 300, 400, 10),
+        ] {
+            assert_eq!(
+                desktop.poll_for(Some(&input), 500),
+                TriggerDecision::Hide,
+                "unexpected button for {input:?}"
+            );
+        }
+
+        desktop.ctrl.update_config(false, &[]);
         assert_eq!(
-            ctrl.evaluate(Some(&input), mon, false),
-            TriggerDecision::Show {
-                x: 1838,
-                y: 198,
-                app_name: "Chrome.exe".to_string(),
-            }
+            desktop.poll_for(Some(&field(200, 300, 400, 36)), 500),
+            TriggerDecision::Hide
         );
     }
 }

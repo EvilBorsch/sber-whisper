@@ -13,6 +13,7 @@ pub struct AppSettings {
     pub popup_timeout_sec: u64,
     pub model_keepalive_min: u64,
     pub auto_launch: bool,
+    pub auto_update: bool,
     pub language_mode: String,
     pub model_variant: String,
     pub quantization: String,
@@ -36,6 +37,7 @@ impl Default for AppSettings {
             popup_timeout_sec: 10,
             model_keepalive_min: 5,
             auto_launch: true,
+            auto_update: true,
             language_mode: "auto".to_string(),
             model_variant: "gigaam-v4-e2e-rnnt".to_string(),
             quantization: "int8".to_string(),
@@ -194,6 +196,7 @@ mod tests {
         assert_eq!(parsed.popup_timeout_sec, 15);
         assert_eq!(parsed.model_keepalive_min, 10);
         assert!(parsed.auto_launch);
+        assert!(parsed.auto_update);
         assert_eq!(parsed.language_mode, "ru");
         assert_eq!(parsed.theme, "siri_aurora");
         assert_eq!(parsed.model_variant, "gigaam-v4-e2e-rnnt");

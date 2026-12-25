@@ -36,6 +36,8 @@ pub struct RuntimeStatus {
 pub struct DictationMachine {
     pub phase: DictationPhase,
     pub session_id: u64,
+    // Диктовка начата кнопкой у поля: её статус показывает сама кнопка, а не плашка.
+    pub started_from_button: bool,
     pub model_ready: bool,
     pub model_loading: bool,
     pub last_error: Option<String>,
@@ -55,6 +57,7 @@ impl DictationMachine {
         Self {
             phase: DictationPhase::Idle,
             session_id: 0,
+            started_from_button: false,
             model_ready: false,
             model_loading: false,
             last_error: None,
@@ -80,25 +83,40 @@ impl DictationMachine {
         }
     }
 
-    fn start_fresh_session(&mut self) -> Vec<MachineEffect> {
+    fn start_fresh_session(&mut self, from_button: bool) -> Vec<MachineEffect> {
         self.session_id += 1;
         let session_id = self.session_id;
         self.phase = DictationPhase::Starting;
+        self.started_from_button = from_button;
         self.last_error = None;
 
-        vec![
-            MachineEffect::ShowPopup,
+        let mut effects = if from_button {
+            Vec::new()
+        } else {
+            vec![MachineEffect::HideTrigger, MachineEffect::ShowPopup]
+        };
+        effects.extend([
             MachineEffect::EmitAsrEvent(json!({
                 "event": "dictation_starting",
                 "session_id": session_id,
             })),
             MachineEffect::SendStartRecording { session_id },
-        ]
+        ]);
+        effects
     }
 
+    // Горячая клавиша или пункт меню: первое нажатие начинает диктовку, второе завершает.
     pub fn on_toggle(&mut self) -> Vec<MachineEffect> {
+        self.toggle(false)
+    }
+
+    pub fn on_button_press(&mut self) -> Vec<MachineEffect> {
+        self.toggle(true)
+    }
+
+    fn toggle(&mut self, from_button: bool) -> Vec<MachineEffect> {
         match self.phase {
-            DictationPhase::Idle => self.start_fresh_session(),
+            DictationPhase::Idle => self.start_fresh_session(from_button),
             DictationPhase::Starting | DictationPhase::Recording => {
                 self.phase = DictationPhase::Transcribing;
                 vec![MachineEffect::SendStopAndTranscribe {
@@ -111,15 +129,10 @@ impl DictationMachine {
                 let mut effects = vec![MachineEffect::SendCancel {
                     session_id: old_session,
                 }];
-                effects.extend(self.start_fresh_session());
+                effects.extend(self.start_fresh_session(from_button));
                 effects
             }
         }
-    }
-
-    pub fn on_start_from_trigger(&mut self) -> Vec<MachineEffect> {
-        // Повторный клик по кнопке триггера во время записи останавливает диктовку (кнопка Stop).
-        self.on_toggle()
     }
 
     pub fn on_cancel(&mut self) -> Vec<MachineEffect> {
@@ -128,9 +141,16 @@ impl DictationMachine {
         self.session_id += 1;
         self.phase = DictationPhase::Idle;
         if was_active {
-            vec![MachineEffect::SendCancel {
-                session_id: cancelled_session,
-            }]
+            // Ответ sidecar придёт с номером старой сессии и будет отброшен, поэтому сообщаем об отмене сами.
+            vec![
+                MachineEffect::SendCancel {
+                    session_id: cancelled_session,
+                },
+                MachineEffect::EmitAsrEvent(json!({
+                    "event": "job_cancelled",
+                    "session_id": cancelled_session,
+                })),
+            ]
         } else {
             Vec::new()
         }
@@ -186,7 +206,13 @@ impl DictationMachine {
                 if let Some(model) = event.get("model").and_then(Value::as_str) {
                     self.last_model = Some(model.to_string());
                 }
-                vec![MachineEffect::EmitAsrEvent(event.clone())]
+                let mut effects = vec![MachineEffect::EmitAsrEvent(event.clone())];
+                // Скачивание модели занимает минуты, в кнопке это не объяснить.
+                let downloading = event.get("stage").and_then(Value::as_str) == Some("downloading");
+                if downloading && self.is_active() {
+                    effects.push(MachineEffect::ShowPopup);
+                }
+                effects
             }
             "model_loaded" => {
                 self.model_loading = false;
@@ -317,6 +343,7 @@ mod tests {
         assert_eq!(
             effects,
             vec![
+                MachineEffect::HideTrigger,
                 MachineEffect::ShowPopup,
                 MachineEffect::EmitAsrEvent(json!({
                     "event": "dictation_starting",
@@ -435,17 +462,61 @@ mod tests {
     }
 
     #[test]
-    fn start_from_trigger_toggles_into_stop_when_already_recording() {
+    fn dictation_from_the_button_keeps_its_status_in_the_button() {
         let mut machine = DictationMachine::new();
-        let _ = machine.on_start_from_trigger();
-        assert_eq!(machine.phase, DictationPhase::Starting);
-        assert_eq!(machine.session_id, 1);
-
-        let stop = machine.on_start_from_trigger();
-        assert_eq!(machine.phase, DictationPhase::Transcribing);
+        let start = machine.on_button_press();
         assert_eq!(
-            stop,
+            start,
+            vec![
+                MachineEffect::EmitAsrEvent(json!({
+                    "event": "dictation_starting",
+                    "session_id": 1,
+                })),
+                MachineEffect::SendStartRecording { session_id: 1 },
+            ]
+        );
+        assert!(machine.started_from_button);
+
+        // Модель уже на диске: плашка не нужна. Модель скачивается: без плашки пользователь решит, что всё зависло.
+        let loading =
+            json!({ "event": "model_loading", "model": "gigaam-v4-e2e-rnnt", "stage": "loading" });
+        assert_eq!(
+            machine.on_sidecar_event(&loading),
+            vec![MachineEffect::EmitAsrEvent(loading)]
+        );
+        let downloading = json!({ "event": "model_loading", "model": "gigaam-v4-e2e-rnnt", "stage": "downloading" });
+        assert_eq!(
+            machine.on_sidecar_event(&downloading),
+            vec![
+                MachineEffect::EmitAsrEvent(downloading),
+                MachineEffect::ShowPopup
+            ]
+        );
+
+        // Начатую кнопкой диктовку можно завершить и горячей клавишей.
+        assert_eq!(
+            machine.on_toggle(),
             vec![MachineEffect::SendStopAndTranscribe { session_id: 1 }]
+        );
+
+        // Ошибке нужно место для текста, поэтому она всегда в плашке.
+        let error = json!({ "event": "error", "session_id": 1, "message": "Transcription failed" });
+        assert_eq!(
+            machine.on_sidecar_event(&error)[0],
+            MachineEffect::ShowPopup
+        );
+
+        let _ = machine.on_toggle();
+        assert!(!machine.started_from_button);
+    }
+
+    #[test]
+    fn startup_download_of_the_model_does_not_pop_up_without_dictation() {
+        let mut machine = DictationMachine::new();
+        let downloading = json!({ "event": "model_loading", "model": "gigaam-v4-e2e-rnnt", "stage": "downloading" });
+        assert_eq!(
+            machine.on_sidecar_event(&downloading),
+            vec![MachineEffect::EmitAsrEvent(downloading)]
         );
     }
 
@@ -503,7 +574,10 @@ mod tests {
         assert_eq!(machine.session_id, 2);
         assert_eq!(
             cancel_effects,
-            vec![MachineEffect::SendCancel { session_id: 1 }]
+            vec![
+                MachineEffect::SendCancel { session_id: 1 },
+                MachineEffect::EmitAsrEvent(json!({ "event": "job_cancelled", "session_id": 1 })),
+            ]
         );
 
         // Повторная отмена в Idle не шлёт лишний cancel_current.
