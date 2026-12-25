@@ -1,7 +1,7 @@
 {
   "name": "sber-whisper-desktop",
   "private": true,
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,6 +9,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "test": "vitest run",
+    "release:publish": "node scripts/publish.mjs",
     "run-local-win": "cmd /c scripts\\windows-run-local-debug.cmd"
   },
   "dependencies": {

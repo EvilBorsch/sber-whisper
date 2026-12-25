@@ -14,7 +14,7 @@ endif
 # Тесты sidecar используют venv сборки, если он уже создан.
 TEST_PYTHON := $(firstword $(wildcard python/.venv-sidecar/bin/python python/.venv-sidecar/Scripts/python.exe) $(PYTHON))
 
-.PHONY: setup dev release release-win release-win-portable release-mac release-linux clean test
+.PHONY: setup dev release release-win release-win-portable release-mac release-linux publish clean test
 
 setup:
 	npm install
@@ -40,13 +40,17 @@ release-win-portable:
 
 release-mac:
 	bash scripts/build-sidecar.sh
-	npm run tauri build -- --bundles dmg
+	bash scripts/with-macos-signing.sh npm run tauri build -- --bundles dmg
 	$(COPY_SCRIPT) macos
 
 release-linux:
 	bash scripts/build-sidecar.sh
 	npm run tauri build -- --bundles appimage,deb
 	$(COPY_SCRIPT) linux
+
+# Собирает версию для текущей ОС и выкладывает её в GitHub Releases, откуда обновляются приложения.
+publish:
+	npm run release:publish -- $(NOTES)
 
 test:
 	npm run test

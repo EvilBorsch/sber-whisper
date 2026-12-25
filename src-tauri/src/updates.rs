@@ -82,6 +82,11 @@ pub(crate) fn available_version(app: &AppHandle) -> Option<String> {
 }
 
 fn check(app: &AppHandle) -> Result<Option<Update>, Error> {
+    // Установленный deb обновляет система, сами мы умеем заменить только AppImage.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("APPIMAGE").is_none() {
+        return Ok(None);
+    }
     let app_handle = app.clone();
     let updater = app
         .updater_builder()

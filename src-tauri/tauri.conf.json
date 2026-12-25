@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Sber Whisper",
-  "version": "0.4.0",
+  "version": "../package.json",
   "identifier": "com.pingv.sberwhisper",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -87,7 +87,20 @@
       }
     },
     "macOS": {
-      "minimumSystemVersion": "12.0"
+      "minimumSystemVersion": "12.0",
+      "signingIdentity": "-",
+      "hardenedRuntime": false
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEFEOUVDMkVBN0M3RkYyQzMKUldURDhuOTg2c0tlclZRcFE1dmNEY3hYT0J4NUJKSk1tNlZoaUNpdmtQZkhhQ2NDZEVZSTBIN2oK",
+      "endpoints": [
+        "https://github.com/EvilBorsch/sber-whisper/releases/latest/download/latest-{{target}}-{{arch}}.json"
+      ],
+      "windows": {
+        "installMode": "quiet"
+      }
     }
   }
 }

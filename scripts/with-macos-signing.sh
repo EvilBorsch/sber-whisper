@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Запускает команду сборки с постоянным самоподписанным сертификатом:
+#   scripts/with-macos-signing.sh npx tauri build --bundles app
+# macOS привязывает доступы к подписи. С одним и тем же сертификатом микрофон и Универсальный доступ
+# переживают обновления, со случайной подписью их пришлось бы выдавать заново после каждой сборки.
+# Сертификат создаётся при первом запуске и лежит в отдельной связке ключей, чтобы сборка не спрашивала пароль.
+set -euo pipefail
+
+IDENTITY="Sber Whisper Signing"
+KEYS_DIR="${HOME}/.tauri"
+KEYCHAIN="${KEYS_DIR}/sber-whisper-signing.keychain-db"
+PASSWORD_FILE="${KEYS_DIR}/sber-whisper-signing.password"
+
+create_certificate() {
+  mkdir -p "${KEYS_DIR}"
+  chmod 700 "${KEYS_DIR}"
+  (umask 077 && /usr/bin/openssl rand -hex 24 > "${PASSWORD_FILE}")
+  local password tmp
+  password="$(cat "${PASSWORD_FILE}")"
+  tmp="$(mktemp -d)"
+
+  cat > "${tmp}/cert.cnf" <<CNF
+[req]
+distinguished_name = subject
+x509_extensions = code_signing
+prompt = no
+[subject]
+CN = ${IDENTITY}
+[code_signing]
+basicConstraints = critical,CA:false
+keyUsage = critical,digitalSignature
+extendedKeyUsage = critical,codeSigning
+CNF
+  /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 7300 -config "${tmp}/cert.cnf" \
+    -keyout "${tmp}/key.pem" -out "${tmp}/cert.pem" 2>/dev/null
+  /usr/bin/openssl pkcs12 -export -inkey "${tmp}/key.pem" -in "${tmp}/cert.pem" \
+    -name "${IDENTITY}" -out "${tmp}/identity.p12" -passout "pass:${password}"
+
+  security create-keychain -p "${password}" "${KEYCHAIN}"
+  security set-keychain-settings "${KEYCHAIN}"
+  security import "${tmp}/identity.p12" -k "${KEYCHAIN}" -P "${password}" -T /usr/bin/codesign >/dev/null
+  # Без этого codesign всё равно показал бы окно с запросом пароля.
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${password}" "${KEYCHAIN}" >/dev/null
+  rm -rf "${tmp}"
+  echo "Created signing certificate in ${KEYCHAIN}. Back up ${KEYS_DIR}."
+}
+
+if [[ ! -f "${KEYCHAIN}" ]]; then
+  create_certificate
+fi
+security unlock-keychain -p "$(cat "${PASSWORD_FILE}")" "${KEYCHAIN}"
+
+# codesign ищет сертификат только в списке поиска связок, поэтому добавляем свою на время сборки.
+SEARCH_LIST=()
+while IFS= read -r keychain; do
+  [[ "${keychain}" == "${KEYCHAIN}" ]] || SEARCH_LIST+=("${keychain}")
+done < <(security list-keychains -d user | sed -E 's/^ *"(.*)"$/\1/')
+trap 'security list-keychains -d user -s "${SEARCH_LIST[@]}"' EXIT
+security list-keychains -d user -s "${SEARCH_LIST[@]}" "${KEYCHAIN}"
+
+APPLE_SIGNING_IDENTITY="${IDENTITY}" "$@"

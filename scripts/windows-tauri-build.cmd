@@ -12,7 +12,7 @@ powershell -ExecutionPolicy Bypass -File scripts/build-sidecar.ps1 -Platform win
 if errorlevel 1 exit /b %errorlevel%
 
 rem npm is npm.cmd: without `call` control never returns to this script.
-call npm run tauri build -- --bundles nsis
+call npm run tauri build -- --bundles nsis %*
 if errorlevel 1 exit /b %errorlevel%
 
 powershell -ExecutionPolicy Bypass -File scripts/copy-artifacts.ps1 windows
