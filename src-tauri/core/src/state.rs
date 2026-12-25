@@ -172,8 +172,10 @@ impl DictationMachine {
         self.last_error = Some(message.clone());
 
         let payload = match session_id {
-            Some(sid) => json!({ "event": "error", "session_id": sid, "message": message }),
-            None => json!({ "event": "error", "message": message }),
+            Some(sid) => {
+                json!({ "event": "error", "session_id": sid, "code": "service", "message": message })
+            }
+            None => json!({ "event": "error", "code": "service", "message": message }),
         };
 
         vec![
@@ -322,6 +324,7 @@ impl DictationMachine {
             MachineEffect::EmitAsrEvent(json!({
                 "event": "error",
                 "session_id": self.session_id,
+                "code": "service",
                 "message": message,
             })),
         ]
@@ -456,6 +459,10 @@ mod tests {
 
         let _ = machine.on_toggle();
         let active_effects = machine.on_sidecar_disconnected();
+        assert!(matches!(
+            &active_effects[1],
+            MachineEffect::EmitAsrEvent(event) if event["code"] == "service"
+        ));
         assert_eq!(machine.phase, DictationPhase::Idle);
         assert_eq!(active_effects.len(), 2);
         assert_eq!(active_effects[0], MachineEffect::ShowPopup);

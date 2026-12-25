@@ -14,6 +14,7 @@ import {
   toggleDictation,
   type AsrEvent,
 } from "../shared/api";
+import { errorText, loadLanguage, tr } from "../shared/i18n";
 import { initialPopupState, reducePopup, type PopupState } from "./state";
 import { Waveform } from "./Waveform";
 import "./popup.css";
@@ -81,7 +82,7 @@ function buildDemoState(demo: string | null): PopupState | null {
       return {
         ...initialPopupState,
         view: "error",
-        message: "Microphone permission is unavailable. Check input device in Settings.",
+        message: errorText({ event: "error", code: "microphone" }),
       };
     default:
       return null;
@@ -300,7 +301,9 @@ function PopupApp() {
 
   const { view, message, loadingStage, recordingStartedAt } = state;
   const loadingText =
-    loadingStage === "downloading" ? "Downloading GigaAM v4…" : "Loading GigaAM v4…";
+    loadingStage === "downloading"
+      ? tr("Скачиваем модель, один раз…", "Downloading the model, one time…")
+      : tr("Загружаем модель…", "Loading the model…");
 
   const renderContent = () => {
     if (view === "listening") {
@@ -309,7 +312,7 @@ function PopupApp() {
           type="button"
           className="pill-main"
           onClick={onStopListening}
-          aria-label="Stop recording and transcribe"
+          aria-label={tr("Завершить и вставить текст", "Stop and insert text")}
         >
           <span className="status-slot" aria-hidden="true">
             <span className="rec-dot" />
@@ -324,7 +327,7 @@ function PopupApp() {
       return (
         <div className="pill-main">
           <Waveform mode="transcribing" level={0.35} active={isVisible} />
-          <span className="pill-label is-secondary">Transcribing…</span>
+          <span className="pill-label is-secondary">{tr("Распознаём…", "Transcribing…")}</span>
         </div>
       );
     }
@@ -359,7 +362,7 @@ function PopupApp() {
               <path d="M3.2 8.4 L6.6 11.8 L12.9 4.6" />
             </svg>
           </span>
-          <span className="pill-label is-success">Inserted</span>
+          <span className="pill-label is-success">{tr("Вставлено", "Inserted")}</span>
         </div>
       );
     }
@@ -376,7 +379,7 @@ function PopupApp() {
               <path d="M2.5 2.5l11 11" />
             </svg>
           </span>
-          <span className="pill-label is-secondary">No speech detected</span>
+          <span className="pill-label is-secondary">{tr("Речь не слышна", "No speech detected")}</span>
         </div>
       );
     }
@@ -405,14 +408,15 @@ function PopupApp() {
             type="button"
             className="action-btn"
             onClick={() => void openSettings()}
-            aria-label="Open settings"
+            aria-label={tr("Настройки", "Settings")}
           >
             <svg viewBox="0 0 16 16" aria-hidden="true">
               <circle cx="8" cy="8" r="2.2" />
               <path d="M8 1.9v1.5M8 12.6v1.5M3.7 3.7l1.05 1.05M11.25 11.25l1.05 1.05M1.9 8h1.5M12.6 8h1.5M3.7 12.3l1.05-1.05M11.25 4.75l1.05-1.05" />
             </svg>
           </button>
-          <button type="button" className="action-btn" onClick={onClose} aria-label="Cancel">
+          <button type="button" className="action-btn" onClick={onClose} aria-label={tr("Отменить (Esc)", "Cancel (Esc)")}
+            title={tr("Отменить (Esc)", "Cancel (Esc)")}>
             <svg viewBox="0 0 16 16" aria-hidden="true">
               <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
             </svg>
@@ -423,8 +427,10 @@ function PopupApp() {
   );
 }
 
-ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-  <React.StrictMode>
-    <PopupApp />
-  </React.StrictMode>,
-);
+void loadLanguage().then(() => {
+  ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
+    <React.StrictMode>
+      <PopupApp />
+    </React.StrictMode>,
+  );
+});

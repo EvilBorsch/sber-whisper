@@ -6,6 +6,7 @@ use enigo::{Direction, Enigo, Key, Keyboard, Settings as EnigoSettings};
 use serde_json::json;
 use tauri::{AppHandle, Manager};
 
+use crate::i18n::tr;
 use crate::{emit_asr_event, log_line, SharedState};
 
 const MODIFIER_WAIT_LIMIT: Duration = Duration::from_millis(250);
@@ -80,7 +81,7 @@ fn send_paste_keystroke() -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn send_paste_keystroke() -> Result<(), String> {
-    if !crate::accessibility::check_accessibility_status().granted {
+    if crate::accessibility::accessibility_problem().is_some() {
         return Err("macOS Accessibility permission not granted".to_string());
     }
     // Raw kVK_ANSI_V не зависит от текущей раскладки клавиатуры.
@@ -130,29 +131,34 @@ fn send_paste_keystroke() -> Result<(), String> {
 
 fn paste_failure_message() -> &'static str {
     #[cfg(target_os = "macos")]
-    {
-        "Text copied to clipboard. Allow Accessibility access in System Settings to enable auto-insert."
+    if crate::accessibility::accessibility_problem().is_some() {
+        return tr(
+            "Текст в буфере обмена. Чтобы он вставлялся сам, дайте Универсальный доступ.",
+            "Text is on the clipboard. Allow Accessibility access to insert it automatically.",
+        );
     }
     #[cfg(target_os = "linux")]
-    {
-        if is_wayland_session() {
-            "Text copied to clipboard. Install wtype or ydotool (or use X11) to enable auto-insert on Wayland."
-        } else {
-            "Text copied to clipboard. Auto-insert failed; press Ctrl+V to paste."
-        }
+    if is_wayland_session() {
+        return tr(
+            "Текст в буфере обмена. Для автовставки в Wayland установите wtype или ydotool.",
+            "Text is on the clipboard. Install wtype or ydotool to insert it automatically on Wayland.",
+        );
     }
-    #[cfg(target_os = "windows")]
-    {
-        "Text copied to clipboard. Auto-insert failed; press Ctrl+V to paste."
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    {
-        "Text copied to clipboard. Auto-insert failed; press Ctrl+V to paste."
+    if cfg!(target_os = "macos") {
+        tr(
+            "Не удалось вставить текст. Он в буфере обмена: нажмите Cmd+V.",
+            "Could not insert the text. It is on the clipboard: press Cmd+V.",
+        )
+    } else {
+        tr(
+            "Не удалось вставить текст. Он в буфере обмена: нажмите Ctrl+V.",
+            "Could not insert the text. It is on the clipboard: press Ctrl+V.",
+        )
     }
 }
 
 // Храним Clipboard в SharedState, чтобы на X11/Wayland владение буфером не сбрасывалось до вставки.
-fn copy_to_clipboard(app: &AppHandle, text: &str) -> Result<(), String> {
+pub(crate) fn copy_to_clipboard(app: &AppHandle, text: &str) -> Result<(), String> {
     let shared = app.state::<SharedState>();
     let mut guard = shared
         .clipboard
@@ -187,7 +193,10 @@ pub fn insert_transcript(app: &AppHandle, session_id: u64, text: &str) {
             &json!({
                 "event": "error",
                 "session_id": session_id,
-                "message": format!("Clipboard copy failed: {e}")
+                "message": tr(
+                    "Не удалось скопировать текст в буфер обмена.",
+                    "Could not copy the text to the clipboard.",
+                )
             }),
         );
         return;

@@ -11,6 +11,7 @@ export interface AppSettings {
   popup_timeout_sec: number;
   model_keepalive_min: number;
   auto_launch: boolean;
+  auto_update: boolean;
   language_mode: LanguageMode;
   model_variant: ModelVariant;
   quantization: QuantizationMode;
@@ -28,16 +29,12 @@ export interface AudioDevice {
   is_default: boolean;
 }
 
-export interface AccessibilityStatus {
-  granted: boolean;
-  can_request: boolean;
-  platform: string;
-  detail: string;
-}
+export type Permission = "accessibility" | "microphone";
 
 export interface PermissionsStatus {
   platform: string;
   accessibility: boolean;
+  accessibility_problem: string | null;
   microphone: boolean;
 }
 
@@ -55,10 +52,24 @@ export type TriggerMode = "idle" | "recording" | "transcribing";
 
 export interface TriggerStateEvent {
   visible: boolean;
-  mode?: TriggerMode;
-  app_name: string;
-  x: number;
-  y: number;
+  mode: TriggerMode;
+}
+
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "ready"
+  | "installing"
+  | "failed";
+
+export interface UpdateStatus {
+  phase: UpdatePhase;
+  current_version: string;
+  new_version: string | null;
+  message: string | null;
 }
 
 export type AsrEventKind =
@@ -82,6 +93,7 @@ export interface AsrEvent {
   session_id?: number;
   stage?: "downloading" | "loading" | string;
   text?: string;
+  code?: string;
   message?: string;
   level?: number;
   bands?: number[];
@@ -117,6 +129,7 @@ let mockSettings: AppSettings = {
   popup_timeout_sec: 10,
   model_keepalive_min: 5,
   auto_launch: true,
+  auto_update: true,
   language_mode: "auto",
   model_variant: "gigaam-v4-e2e-rnnt",
   quantization: "int8",
@@ -187,11 +200,11 @@ export async function toggleDictation(): Promise<void> {
   return invoke("toggle_dictation");
 }
 
-export async function startDictationFromTrigger(): Promise<void> {
+export async function pressMicButton(): Promise<void> {
   if (!isTauriRuntime()) {
     return;
   }
-  return invoke("start_dictation_from_trigger");
+  return invoke("press_mic_button");
 }
 
 export async function dismissInputTrigger(): Promise<void> {
@@ -208,54 +221,74 @@ export async function listAudioDevices(): Promise<AudioDevice[]> {
   return invoke<AudioDevice[]>("list_audio_devices");
 }
 
-export async function getAccessibilityStatus(): Promise<AccessibilityStatus> {
-  if (!isTauriRuntime()) {
-    const demoA11y = readUrlParam("a11y");
-    if (demoA11y === "denied") {
-      return {
-        granted: false,
-        can_request: true,
-        platform: "macos",
-        detail: "Grant Accessibility access in System Settings to detect text fields.",
-      };
-    }
-    return {
-      granted: true,
-      can_request: false,
-      platform: "windows",
-      detail: "UI Automation focus detection is active.",
-    };
-  }
-  return invoke<AccessibilityStatus>("get_accessibility_status");
-}
-
-export async function openAccessibilitySettings(): Promise<void> {
-  if (!isTauriRuntime()) {
-    return;
-  }
-  return invoke("open_accessibility_settings");
-}
-
 export async function getPermissionsStatus(): Promise<PermissionsStatus> {
   if (!isTauriRuntime()) {
     const demo = readUrlParam("permissions");
-    if (demo === "missing") {
-      return { platform: "macos", accessibility: false, microphone: true };
-    }
-    if (demo === "all-missing") {
-      return { platform: "macos", accessibility: false, microphone: false };
-    }
-    const isMac = typeof navigator !== "undefined" && navigator.platform.startsWith("Mac");
-    return { platform: isMac ? "macos" : "windows", accessibility: true, microphone: true };
+    return {
+      platform: readUrlParam("platform") ?? "macos",
+      accessibility: !demo,
+      accessibility_problem: demo ? "Установите python3-gi и gir1.2-atspi-2.0." : null,
+      microphone: demo !== "all-missing",
+    };
   }
   return invoke<PermissionsStatus>("get_permissions_status");
 }
 
-export async function openMicrophoneSettings(): Promise<void> {
+export async function requestPermission(permission: Permission): Promise<void> {
   if (!isTauriRuntime()) {
     return;
   }
-  return invoke("open_microphone_settings");
+  return invoke("request_permission", { permission });
+}
+
+export async function resetPermission(permission: Permission): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  return invoke("reset_permission", { permission });
+}
+
+export async function revealApp(): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  return invoke("reveal_app");
+}
+
+export async function getLanguage(): Promise<string> {
+  const fallback = typeof navigator !== "undefined" ? navigator.language : "en";
+  if (!isTauriRuntime()) {
+    return readUrlParam("lang") ?? fallback;
+  }
+  return invoke<string>("get_language").catch(() => fallback);
+}
+
+export async function getUpdateStatus(): Promise<UpdateStatus> {
+  if (!isTauriRuntime()) {
+    const phase = (readUrlParam("update") ?? "up_to_date") as UpdatePhase;
+    const hasUpdate = ["available", "downloading", "ready", "installing"].includes(phase);
+    return {
+      phase,
+      current_version: "0.5.0",
+      new_version: hasUpdate ? "0.5.1" : null,
+      message: phase === "failed" ? "Не удалось связаться с GitHub. Проверьте интернет." : null,
+    };
+  }
+  return invoke<UpdateStatus>("get_update_status");
+}
+
+export async function checkForUpdates(): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  return invoke("check_for_updates");
+}
+
+export async function installUpdate(): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  return invoke("install_update");
 }
 
 export async function getRuntimeStatus(): Promise<RuntimeStatus> {
@@ -296,4 +329,13 @@ export async function subscribeSettingsUpdated(
     return () => {};
   }
   return listen<AppSettings>("settings_updated", (event) => handler(event.payload));
+}
+
+export async function subscribeUpdateStatus(
+  handler: (payload: UpdateStatus) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<UpdateStatus>("update_status", (event) => handler(event.payload));
 }

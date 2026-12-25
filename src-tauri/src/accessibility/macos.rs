@@ -1,11 +1,22 @@
 use std::ffi::{c_char, c_void, CStr};
+use std::path::Path;
 use std::process::Command;
 use std::ptr;
+use std::time::{Duration, Instant};
 
-use sber_whisper_core::{estimate_single_line_caret_rect, FocusedInput, MonitorBounds, ScreenRect};
+use objc2::rc::autoreleasepool;
+use objc2::runtime::AnyObject;
+use objc2::{define_class, ClassType, MainThreadMarker};
+use objc2_app_kit::{
+    NSApplication, NSPanel, NSRunningApplication, NSStatusWindowLevel, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+};
+use objc2_foundation::{NSPoint, NSRect, NSSize};
+use sber_whisper_core::{FocusedInput, MonitorBounds, ScreenRect};
 use tauri::WebviewWindow;
 
-use super::{AccessibilityStatus, FocusSample};
+use super::FocusSample;
+use crate::i18n::tr;
 
 type CFTypeRef = *const c_void;
 type CFStringRef = *const c_void;
@@ -18,8 +29,15 @@ const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_AX_ERROR_SUCCESS: i32 = 0;
 const K_AX_VALUE_TYPE_CGPOINT: i32 = 1;
 const K_AX_VALUE_TYPE_CGSIZE: i32 = 2;
-const K_AX_VALUE_TYPE_CGRECT: i32 = 3;
 const K_AX_VALUE_TYPE_CFRANGE: i32 = 4;
+
+// Зависшее чужое приложение не должно останавливать слежение за фокусом.
+const AX_TIMEOUT_SEC: f32 = 0.3;
+// VS Code держит фокус в невидимом поле шириной 0, границы редактора есть только у его родителя.
+const MIN_FIELD_WIDTH: f64 = 24.0;
+const MAX_PARENT_STEPS: usize = 6;
+// Chromium строит дерево доступности 1–3 секунды и может выключить его после простоя.
+const WAKE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -96,27 +114,19 @@ extern "C" {
         attribute: CFStringRef,
         value: *mut CFTypeRef,
     ) -> i32;
-    fn AXUIElementCopyParameterizedAttributeValue(
+    fn AXUIElementSetAttributeValue(
         element: AXUIElementRef,
-        parameterized_attribute: CFStringRef,
-        parameter: CFTypeRef,
-        result: *mut CFTypeRef,
+        attribute: CFStringRef,
+        value: CFTypeRef,
     ) -> i32;
+    fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout_sec: f32) -> i32;
     fn AXUIElementIsAttributeSettable(
         element: AXUIElementRef,
         attribute: CFStringRef,
         settable: *mut u8,
     ) -> i32;
     fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> i32;
-    fn AXValueCreate(value_type: i32, value_ptr: *const c_void) -> AXValueRef;
     fn AXValueGetValue(value: AXValueRef, value_type: i32, value_ptr: *mut c_void) -> bool;
-}
-
-#[link(name = "objc")]
-extern "C" {
-    fn sel_registerName(name: *const c_char) -> *const c_void;
-    fn objc_getClass(name: *const c_char) -> *const c_void;
-    fn objc_msgSend();
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -128,6 +138,7 @@ extern "C" {
         matching_display_count: *mut u32,
     ) -> i32;
     fn CGDisplayBounds(display: u32) -> CGRect;
+    fn CGMainDisplayID() -> u32;
 }
 
 struct CfGuard(CFTypeRef);
@@ -183,7 +194,12 @@ fn cf_string_to_rust(cf: CFTypeRef) -> Option<String> {
     if !ok {
         return None;
     }
-    unsafe { CStr::from_ptr(buf.as_ptr()).to_str().ok().map(ToString::to_string) }
+    unsafe {
+        CStr::from_ptr(buf.as_ptr())
+            .to_str()
+            .ok()
+            .map(ToString::to_string)
+    }
 }
 
 fn copy_attr(element: AXUIElementRef, attr_name: &str) -> Option<CfGuard> {
@@ -234,48 +250,19 @@ fn monitor_bounds_at(point: CGPoint) -> Option<MonitorBounds> {
     })
 }
 
-pub fn check_accessibility_status() -> AccessibilityStatus {
-    let granted = unsafe { AXIsProcessTrusted() };
-    AccessibilityStatus {
-        granted,
-        can_request: !granted,
-        platform: "macos".to_string(),
-        detail: if granted {
-            "macOS Accessibility access granted.".to_string()
-        } else {
-            "Enable Sber Whisper in System Settings → Privacy & Security → Accessibility."
-                .to_string()
-        },
-    }
+pub fn accessibility_problem() -> Option<&'static str> {
+    (!unsafe { AXIsProcessTrusted() }).then(|| {
+        tr(
+            "Включите Sber Whisper в Системных настройках → Конфиденциальность и безопасность → Универсальный доступ.",
+            "Enable Sber Whisper in System Settings → Privacy & Security → Accessibility.",
+        )
+    })
 }
 
 pub fn activate_application() {
-    unsafe {
-        let class = objc_getClass(b"NSApplication\0".as_ptr() as *const c_char);
-        let sel_shared = sel_registerName(b"sharedApplication\0".as_ptr() as *const c_char);
-        let send_obj: extern "C" fn(*const c_void, *const c_void) -> *mut c_void =
-            std::mem::transmute(objc_msgSend as *const ());
-        let app = send_obj(class, sel_shared);
-        if app.is_null() {
-            return;
-        }
-
-        let sel_responds =
-            sel_registerName(b"respondsToSelector:\0".as_ptr() as *const c_char);
-        let sel_activate = sel_registerName(b"activate\0".as_ptr() as *const c_char);
-        let responds: extern "C" fn(*mut c_void, *const c_void, *const c_void) -> i8 =
-            std::mem::transmute(objc_msgSend as *const ());
-        if responds(app, sel_responds, sel_activate) != 0 {
-            let send_void: extern "C" fn(*mut c_void, *const c_void) =
-                std::mem::transmute(objc_msgSend as *const ());
-            send_void(app, sel_activate);
-        }
-
-        let sel_ignoring =
-            sel_registerName(b"activateIgnoringOtherApps:\0".as_ptr() as *const c_char);
-        let send_bool: extern "C" fn(*mut c_void, *const c_void, i8) =
-            std::mem::transmute(objc_msgSend as *const ());
-        send_bool(app, sel_ignoring, 1);
+    if let Some(mtm) = MainThreadMarker::new() {
+        #[allow(deprecated)]
+        NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     }
 }
 
@@ -302,63 +289,147 @@ pub fn open_accessibility_settings() -> Result<(), String> {
     Ok(())
 }
 
-pub fn configure_non_activating_window(window: &WebviewWindow) {
-    let Ok(ns_window) = window.ns_window() else {
-        return;
-    };
-    if ns_window.is_null() {
-        return;
-    }
+define_class!(
+    // Только NSPanel умеет принимать клики, не активируя приложение и не забирая фокус у поля ввода.
+    #[unsafe(super(NSPanel))]
+    #[name = "SberWhisperOverlayPanel"]
+    struct OverlayPanel;
 
-    // NSWindowCollectionBehavior: CanJoinAllSpaces | Stationary | FullScreenAuxiliary.
-    const COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 4) | (1 << 8);
-    // NSStatusWindowLevel (25) держит оверлей поверх обычных и полноэкранных окон.
-    const FLOATING_LEVEL: isize = 25;
-    const STYLE_MASK_NONACTIVATING_PANEL: usize = 1 << 7;
+    impl OverlayPanel {
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key_window(&self) -> bool {
+            false
+        }
 
-    unsafe {
-        let send_bool: extern "C" fn(*mut c_void, *const c_void, i8) =
-            std::mem::transmute(objc_msgSend as *const ());
-        let send_usize: extern "C" fn(*mut c_void, *const c_void, usize) =
-            std::mem::transmute(objc_msgSend as *const ());
-        let send_isize: extern "C" fn(*mut c_void, *const c_void, isize) =
-            std::mem::transmute(objc_msgSend as *const ());
-        let send_is_kind: extern "C" fn(*mut c_void, *const c_void, *const c_void) -> i8 =
-            std::mem::transmute(objc_msgSend as *const ());
-        let send_get_usize: extern "C" fn(*mut c_void, *const c_void) -> usize =
-            std::mem::transmute(objc_msgSend as *const ());
-
-        let sel_hides = sel_registerName(b"setHidesOnDeactivate:\0".as_ptr() as *const c_char);
-        send_bool(ns_window, sel_hides, 0);
-
-        let sel_behavior = sel_registerName(b"setCollectionBehavior:\0".as_ptr() as *const c_char);
-        send_usize(ns_window, sel_behavior, COLLECTION_BEHAVIOR);
-
-        let sel_level = sel_registerName(b"setLevel:\0".as_ptr() as *const c_char);
-        send_isize(ns_window, sel_level, FLOATING_LEVEL);
-
-        let panel_cls = objc_getClass(b"NSPanel\0".as_ptr() as *const c_char);
-        if !panel_cls.is_null() {
-            let sel_is_kind = sel_registerName(b"isKindOfClass:\0".as_ptr() as *const c_char);
-            if send_is_kind(ns_window, sel_is_kind, panel_cls) != 0 {
-                let sel_mask = sel_registerName(b"styleMask\0".as_ptr() as *const c_char);
-                let sel_set_mask = sel_registerName(b"setStyleMask:\0".as_ptr() as *const c_char);
-                let current = send_get_usize(ns_window, sel_mask);
-                send_usize(
-                    ns_window,
-                    sel_set_mask,
-                    current | STYLE_MASK_NONACTIVATING_PANEL,
-                );
-            }
+        #[unsafe(method(canBecomeMainWindow))]
+        fn can_become_main_window(&self) -> bool {
+            false
         }
     }
+);
+
+fn ns_window(window: &WebviewWindow) -> Option<&NSWindow> {
+    let raw = window.ns_window().ok()? as *const NSWindow;
+    unsafe { raw.as_ref() }
 }
 
-pub struct FocusPoller;
+pub fn configure_non_activating_window(window: &WebviewWindow) {
+    let Some(ns_window) = ns_window(window) else {
+        return;
+    };
+    // Tauri создаёт обычный NSWindow, поэтому подменяем класс уже созданного окна.
+    unsafe { AnyObject::set_class(ns_window, OverlayPanel::class()) };
+    ns_window.setStyleMask(ns_window.styleMask() | NSWindowStyleMask::NonactivatingPanel);
+    ns_window.setHidesOnDeactivate(false);
+    ns_window.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::FullScreenAuxiliary,
+    );
+    ns_window.setLevel(NSStatusWindowLevel);
+}
+
+// Меняет положение и размер одним вызовом, чтобы растущая влево кнопка не дёргалась.
+pub fn set_window_frame(window: &WebviewWindow, frame: ScreenRect) {
+    let Some(ns_window) = ns_window(window) else {
+        return;
+    };
+    // В AppKit начало координат в левом нижнем углу главного экрана.
+    let main_height = unsafe { CGDisplayBounds(CGMainDisplayID()) }.size.height;
+    let origin = NSPoint::new(
+        frame.x as f64,
+        main_height - (frame.y + frame.height) as f64,
+    );
+    let size = NSSize::new(frame.width as f64, frame.height as f64);
+    ns_window.setFrame_display(NSRect::new(origin, size), true);
+}
+
+// У всех браузеров на Chromium и у Electron движок лежит в «<Имя> Framework.framework».
+fn is_chromium(app: &NSRunningApplication) -> bool {
+    let Some(bundle) = app.bundleURL().and_then(|url| url.path()) else {
+        return false;
+    };
+    let frameworks = Path::new(&bundle.to_string()).join("Contents/Frameworks");
+    std::fs::read_dir(frameworks).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with(" Framework.framework")
+        })
+    })
+}
+
+fn copy_ax_value<T: Default>(
+    element: AXUIElementRef,
+    attr_name: &str,
+    value_type: i32,
+) -> Option<T> {
+    let raw = copy_attr(element, attr_name)?;
+    let mut value = T::default();
+    let ok = unsafe {
+        AXValueGetValue(
+            raw.as_ptr(),
+            value_type,
+            &mut value as *mut T as *mut c_void,
+        )
+    };
+    ok.then_some(value)
+}
+
+fn element_rect(element: AXUIElementRef) -> Option<CGRect> {
+    Some(CGRect {
+        origin: copy_ax_value(element, "AXPosition", K_AX_VALUE_TYPE_CGPOINT)?,
+        size: copy_ax_value(element, "AXSize", K_AX_VALUE_TYPE_CGSIZE)?,
+    })
+}
+
+// Границы поля, видимые пользователю: у длинного документа низ поля может быть далеко за краем окна.
+fn visible_field_rect(focused: AXUIElementRef) -> Option<CGRect> {
+    let mut rect = element_rect(focused)?;
+    let mut parent = copy_attr(focused, "AXParent");
+    for _ in 0..MAX_PARENT_STEPS {
+        if rect.size.width >= MIN_FIELD_WIDTH {
+            break;
+        }
+        let element = parent?;
+        rect = element_rect(element.as_ptr())?;
+        parent = copy_attr(element.as_ptr(), "AXParent");
+    }
+
+    let window = copy_attr(focused, "AXWindow").and_then(|window| element_rect(window.as_ptr()));
+    let Some(window) = window else {
+        return Some(rect);
+    };
+    let left = rect.origin.x.max(window.origin.x);
+    let top = rect.origin.y.max(window.origin.y);
+    let right = (rect.origin.x + rect.size.width).min(window.origin.x + window.size.width);
+    let bottom = (rect.origin.y + rect.size.height).min(window.origin.y + window.size.height);
+    (right > left && bottom > top).then_some(CGRect {
+        origin: CGPoint { x: left, y: top },
+        size: CGSize {
+            width: right - left,
+            height: bottom - top,
+        },
+    })
+}
+
+pub struct FocusPoller {
+    system_wide: Option<CfGuard>,
+    last_wake: Option<(i32, Instant)>,
+}
 
 impl FocusPoller {
     pub fn new() -> Self {
-        Self
+        let system_wide = CfGuard::new(unsafe { AXUIElementCreateSystemWide() });
+        if let Some(element) = &system_wide {
+            // Таймаут на общесистемном элементе действует на все запросы процесса.
+            unsafe { AXUIElementSetMessagingTimeout(element.as_ptr(), AX_TIMEOUT_SEC) };
+        }
+        Self {
+            system_wide,
+            last_wake: None,
+        }
     }
 
     pub(crate) fn query(&mut self) -> Option<FocusSample> {
@@ -366,313 +437,93 @@ impl FocusPoller {
             return None;
         }
 
-        let system_wide = CfGuard::new(unsafe { AXUIElementCreateSystemWide() })?;
-        let focused = copy_attr(system_wide.as_ptr(), "AXFocusedUIElement")?;
-
-        if copy_bool_attr(focused.as_ptr(), "AXEnabled") == Some(false) {
+        let focused = self.focused_element()?;
+        let focused = focused.as_ptr();
+        if copy_bool_attr(focused, "AXEnabled") == Some(false) {
             return None;
         }
 
-        let role = copy_string_attr(focused.as_ptr(), "AXRole").unwrap_or_default();
-        let subrole = copy_string_attr(focused.as_ptr(), "AXSubrole").unwrap_or_default();
-        let is_password = role == "AXSecureTextField" || subrole == "AXSecureTextField";
+        let role = copy_string_attr(focused, "AXRole").unwrap_or_default();
+        let is_password = role == "AXSecureTextField"
+            || copy_string_attr(focused, "AXSubrole").as_deref() == Some("AXSecureTextField");
+        let is_text_role = matches!(
+            role.as_str(),
+            "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox" | "AXWebArea" | "AXGroup"
+        );
+        let is_editable = is_text_role && is_attr_settable(focused, "AXValue");
 
-        let is_editable = match role.as_str() {
-            "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox" => {
-                is_attr_settable(focused.as_ptr(), "AXValue")
-            }
-            "AXSecureTextField" => true,
-            "AXWebArea" | "AXGroup" => {
-                copy_bool_attr(focused.as_ptr(), "AXEditable").unwrap_or(false)
-            }
-            _ => false,
-        };
-
-        let pos_attr = copy_attr(focused.as_ptr(), "AXPosition")?;
-        let size_attr = copy_attr(focused.as_ptr(), "AXSize")?;
-
-        let mut origin = CGPoint::default();
-        let mut size = CGSize::default();
-        let pos_ok = unsafe {
-            AXValueGetValue(
-                pos_attr.as_ptr(),
-                K_AX_VALUE_TYPE_CGPOINT,
-                &mut origin as *mut CGPoint as *mut c_void,
-            )
-        };
-        let size_ok = unsafe {
-            AXValueGetValue(
-                size_attr.as_ptr(),
-                K_AX_VALUE_TYPE_CGSIZE,
-                &mut size as *mut CGSize as *mut c_void,
-            )
-        };
-        if !pos_ok || !size_ok {
-            return None;
-        }
+        let own_origin: CGPoint = copy_ax_value(focused, "AXPosition", K_AX_VALUE_TYPE_CGPOINT)?;
+        let rect = visible_field_rect(focused)?;
+        let selection: CFRange =
+            copy_ax_value(focused, "AXSelectedTextRange", K_AX_VALUE_TYPE_CFRANGE)
+                .unwrap_or_default();
+        // Скрытое поле VS Code пустое, но ездит за курсором, поэтому учитываем и его положение.
+        let cursor = (
+            selection.location as i64 + (own_origin.x - rect.origin.x).round() as i64,
+            selection.length as i64 + (own_origin.y - rect.origin.y).round() as i64,
+        );
 
         let mut pid: i32 = 0;
-        let _ = unsafe { AXUIElementGetPid(focused.as_ptr(), &mut pid) };
-        let app_name = if pid > 0 {
-            CfGuard::new(unsafe { AXUIElementCreateApplication(pid) })
-                .and_then(|app_el| copy_string_attr(app_el.as_ptr(), "AXTitle"))
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-
-        let center = CGPoint {
-            x: origin.x + size.width / 2.0,
-            y: origin.y + size.height / 2.0,
-        };
-        let monitor = monitor_bounds_at(center);
-        let input_rect = ScreenRect {
-            x: origin.x.round() as i32,
-            y: origin.y.round() as i32,
-            width: size.width.round() as i32,
-            height: size.height.round() as i32,
-        };
-        let caret = if is_editable && !is_password {
-            copy_caret_rect(focused.as_ptr(), input_rect, &role)
-        } else {
-            None
-        };
+        unsafe { AXUIElementGetPid(focused, &mut pid) };
+        let app_name = CfGuard::new(unsafe { AXUIElementCreateApplication(pid) })
+            .and_then(|app| copy_string_attr(app.as_ptr(), "AXTitle"))
+            .unwrap_or_default();
 
         Some(FocusSample {
             input: FocusedInput {
-                rect: input_rect,
-                caret,
+                rect: ScreenRect {
+                    x: rect.origin.x.round() as i32,
+                    y: rect.origin.y.round() as i32,
+                    width: rect.size.width.round() as i32,
+                    height: rect.size.height.round() as i32,
+                },
+                cursor: Some(cursor),
                 app_name,
-                pid: pid.max(0) as u32,
+                pid: pid as u32,
                 is_editable,
                 is_password,
             },
-            monitor,
+            monitor: monitor_bounds_at(CGPoint {
+                x: rect.origin.x + rect.size.width / 2.0,
+                y: rect.origin.y + rect.size.height / 2.0,
+            }),
             scale: 1.0,
+        })
+    }
+
+    // Chrome и Electron не отвечают на общесистемный запрос фокуса, поэтому спрашиваем активное приложение напрямую.
+    fn focused_element(&mut self) -> Option<CfGuard> {
+        autoreleasepool(|_| {
+            let frontmost = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+            let pid = frontmost.processIdentifier();
+            let app = CfGuard::new(unsafe { AXUIElementCreateApplication(pid) })?;
+            if let Some(focused) = copy_attr(app.as_ptr(), "AXFocusedUIElement") {
+                return Some(focused);
+            }
+
+            let recently_woken = self
+                .last_wake
+                .is_some_and(|(woken, at)| woken == pid && at.elapsed() < WAKE_RETRY_INTERVAL);
+            if !recently_woken && is_chromium(&frontmost) {
+                wake_chromium_accessibility(app.as_ptr());
+                self.last_wake = Some((pid, Instant::now()));
+            }
+
+            // Поле Spotlight и других панелей поверх окон не принадлежит активному приложению.
+            copy_attr(self.system_wide.as_ref()?.as_ptr(), "AXFocusedUIElement")
         })
     }
 }
 
-fn is_usable_ax_rect(rect: CGRect, input_rect: ScreenRect, reject_wide: bool) -> bool {
-    if !rect.origin.x.is_finite()
-        || !rect.origin.y.is_finite()
-        || !rect.size.width.is_finite()
-        || !rect.size.height.is_finite()
-        || rect.size.height < 1.0
-        || rect.size.width < 0.0
-    {
-        return false;
-    }
-    if rect.origin.x == 0.0 && rect.origin.y == 0.0 && (input_rect.x > 64 || input_rect.y > 64) {
-        return false;
-    }
-    if reject_wide && rect.size.width > 40.0 {
-        return false;
-    }
-    let pad = 48.0;
-    let in_x = rect.origin.x >= input_rect.x as f64 - pad
-        && rect.origin.x <= (input_rect.x + input_rect.width) as f64 + pad;
-    let in_y = rect.origin.y >= input_rect.y as f64 - pad
-        && rect.origin.y <= (input_rect.y + input_rect.height) as f64 + pad;
-    in_x && in_y
-}
-
-fn bounds_for_cf_range(element: AXUIElementRef, range: CFRange) -> Option<CGRect> {
-    let range_val = CfGuard::new(unsafe {
-        AXValueCreate(
-            K_AX_VALUE_TYPE_CFRANGE,
-            &range as *const CFRange as *const c_void,
-        )
-    })?;
-    let attr_name = make_cf_string("AXBoundsForRange")?;
-    let mut raw: CFTypeRef = ptr::null();
-    let err = unsafe {
-        AXUIElementCopyParameterizedAttributeValue(
-            element,
-            attr_name.as_ptr(),
-            range_val.as_ptr(),
-            &mut raw,
-        )
-    };
-    if err != K_AX_ERROR_SUCCESS {
-        return None;
-    }
-    let bounds_val = CfGuard::new(raw)?;
-    let mut rect = CGRect::default();
-    let ok = unsafe {
-        AXValueGetValue(
-            bounds_val.as_ptr(),
-            K_AX_VALUE_TYPE_CGRECT,
-            &mut rect as *mut CGRect as *mut c_void,
-        )
-    };
-    ok.then_some(rect)
-}
-
-fn copy_string_for_cf_range(element: AXUIElementRef, range: CFRange) -> Option<String> {
-    let range_val = CfGuard::new(unsafe {
-        AXValueCreate(
-            K_AX_VALUE_TYPE_CFRANGE,
-            &range as *const CFRange as *const c_void,
-        )
-    })?;
-    let attr_name = make_cf_string("AXStringForRange")?;
-    let mut raw: CFTypeRef = ptr::null();
-    let err = unsafe {
-        AXUIElementCopyParameterizedAttributeValue(
-            element,
-            attr_name.as_ptr(),
-            range_val.as_ptr(),
-            &mut raw,
-        )
-    };
-    if err != K_AX_ERROR_SUCCESS {
-        return None;
-    }
-    let val = CfGuard::new(raw)?;
-    cf_string_to_rust(val.as_ptr())
-}
-
-fn slice_utf16_prefix(s: &str, max_units: usize) -> String {
-    let mut units = 0;
-    let mut end_byte = 0;
-    for (idx, ch) in s.char_indices() {
-        let len = ch.len_utf16();
-        if units + len > max_units {
-            break;
-        }
-        units += len;
-        end_byte = idx + ch.len_utf8();
-    }
-    s[..end_byte].to_string()
-}
-
-fn to_caret_screen_rect(rect: CGRect, use_right_edge: bool) -> ScreenRect {
-    let x = if use_right_edge {
-        rect.origin.x + rect.size.width
-    } else {
-        rect.origin.x
-    };
-    ScreenRect {
-        x: x.round() as i32,
-        y: rect.origin.y.round() as i32,
-        width: 2,
-        height: rect.size.height.max(20.0).round() as i32,
-    }
-}
-
-fn copy_caret_rect(
-    element: AXUIElementRef,
-    input_rect: ScreenRect,
-    role: &str,
-) -> Option<ScreenRect> {
-    // 1. Точные координаты через AXSelectedTextRange -> AXBoundsForRange
-    // (с фолбэком на соседний символ для свёрнутых диапазонов length=0).
-    let selected_range = copy_attr(element, "AXSelectedTextRange").and_then(|val| {
-        let mut range = CFRange::default();
-        let ok = unsafe {
-            AXValueGetValue(
-                val.as_ptr(),
-                K_AX_VALUE_TYPE_CFRANGE,
-                &mut range as *mut CFRange as *mut c_void,
-            )
+// Chromium строит дерево доступности только по просьбе: Electron — по своему атрибуту, браузеры — по системному.
+fn wake_chromium_accessibility(app: AXUIElementRef) {
+    for attr_name in ["AXManualAccessibility", "AXEnhancedUserInterface"] {
+        let Some(key) = make_cf_string(attr_name) else {
+            return;
         };
-        ok.then_some(range)
-    });
-
-    if let Some(range) = selected_range {
-        if let Some(rect) = bounds_for_cf_range(element, range) {
-            if is_usable_ax_rect(rect, input_rect, range.length == 0) {
-                return Some(to_caret_screen_rect(rect, true));
-            }
-        }
-
-        let caret_end = (range.location + range.length).max(0);
-        if caret_end > 0 {
-            let prev = CFRange {
-                location: caret_end - 1,
-                length: 1,
-            };
-            if let Some(rect) = bounds_for_cf_range(element, prev) {
-                if is_usable_ax_rect(rect, input_rect, false) {
-                    return Some(to_caret_screen_rect(rect, true));
-                }
-            }
-        } else {
-            let first = CFRange {
-                location: 0,
-                length: 1,
-            };
-            if let Some(rect) = bounds_for_cf_range(element, first) {
-                if is_usable_ax_rect(rect, input_rect, false) {
-                    return Some(to_caret_screen_rect(rect, false));
-                }
-            }
+        let err = unsafe { AXUIElementSetAttributeValue(app, key.as_ptr(), kCFBooleanTrue) };
+        if err == K_AX_ERROR_SUCCESS {
+            return;
         }
     }
-
-    // 2. WebKit / Chromium / Electron часто отдают каретку только через TextMarkerRange.
-    if let Some(marker_range) = copy_attr(element, "AXSelectedTextMarkerRange") {
-        if let Some(attr_name) = make_cf_string("AXBoundsForTextMarkerRange") {
-            let mut raw: CFTypeRef = ptr::null();
-            let err = unsafe {
-                AXUIElementCopyParameterizedAttributeValue(
-                    element,
-                    attr_name.as_ptr(),
-                    marker_range.as_ptr(),
-                    &mut raw,
-                )
-            };
-            if err == K_AX_ERROR_SUCCESS {
-                if let Some(bounds_val) = CfGuard::new(raw) {
-                    let mut rect = CGRect::default();
-                    let ok = unsafe {
-                        AXValueGetValue(
-                            bounds_val.as_ptr(),
-                            K_AX_VALUE_TYPE_CGRECT,
-                            &mut rect as *mut CGRect as *mut c_void,
-                        )
-                    };
-                    let has_selection = copy_string_attr(element, "AXSelectedText")
-                        .is_some_and(|s| !s.is_empty());
-                    if ok && is_usable_ax_rect(rect, input_rect, !has_selection) {
-                        return Some(to_caret_screen_rect(rect, true));
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Однострочные поля без AXBoundsForRange (например, адресная строка Chrome):
-    // оцениваем позицию каретки по тексту до индекса курсора, чтобы кнопка не улетала в правый край.
-    let is_single_line = matches!(role, "AXTextField" | "AXSearchField" | "AXComboBox")
-        || input_rect.height <= 60;
-    if is_single_line {
-        let text_before = if let Some(range) = selected_range {
-            let end_utf16 = (range.location + range.length).max(0) as usize;
-            if end_utf16 == 0 {
-                Some(String::new())
-            } else {
-                copy_string_for_cf_range(
-                    element,
-                    CFRange {
-                        location: 0,
-                        length: end_utf16.min(256) as isize,
-                    },
-                )
-                .or_else(|| {
-                    copy_string_attr(element, "AXValue")
-                        .map(|v| slice_utf16_prefix(&v, end_utf16))
-                })
-            }
-        } else {
-            copy_string_attr(element, "AXValue")
-        };
-
-        if let Some(prefix) = text_before {
-            return estimate_single_line_caret_rect(input_rect, &prefix, 1.0);
-        }
-    }
-
-    None
 }

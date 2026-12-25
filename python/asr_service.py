@@ -543,7 +543,7 @@ def _open_input_stream(device: int | str | None) -> Any:
 def start_recording(session_id: int | None = None, device: str | int | None = None) -> None:
     sid = _next_session_id(session_id)
     if sd is None:
-        emit("error", session_id=sid, message=f"Audio capture dependency missing: {SOUNDDEVICE_IMPORT_ERROR}")
+        emit("error", session_id=sid, code="microphone", message=f"Audio capture dependency missing: {SOUNDDEVICE_IMPORT_ERROR}")
         return
 
     with STATE.audio_lock:
@@ -598,7 +598,7 @@ def start_recording(session_id: int | None = None, device: str | int | None = No
             STATE.frames = []
         with STATE.session_lock:
             STATE.sessions.pop(sid, None)
-        emit("error", session_id=sid, message=f"Microphone error: {exc}")
+        emit("error", session_id=sid, code="microphone", message=f"Microphone error: {exc}")
         LOGGER.exception("failed to start recording")
 
 
@@ -654,7 +654,7 @@ def stop_and_transcribe(session_id: int | None = None) -> None:
     emit("recording_stopped", session_id=sid)
 
     if not frames:
-        emit("error", session_id=sid, message="No audio captured. Check microphone permission.")
+        emit("error", session_id=sid, code="no_audio", message="No audio captured. Check microphone permission.")
         with STATE.session_lock:
             STATE.sessions.pop(sid, None)
         return
@@ -837,7 +837,12 @@ def transcribe_worker(frames: list[np.ndarray], cancel_event: threading.Event, s
         if cancel_event.is_set():
             _emit_cancelled_once(session_id)
             return
-        emit("error", session_id=session_id, message=f"Transcription failed: {exc}")
+        emit(
+            "error",
+            session_id=session_id,
+            code="transcription" if model_acquired else "model",
+            message=f"Transcription failed: {exc}",
+        )
         LOGGER.exception("transcription failed")
     finally:
         if model_acquired:

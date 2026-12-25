@@ -1,4 +1,5 @@
 import React from "react";
+import { tr } from "../shared/i18n";
 import { formatHotkeyDisplay, hotkeyFromKeyboardEvent } from "./hotkey";
 
 interface HotkeyRecorderProps {
@@ -9,7 +10,7 @@ interface HotkeyRecorderProps {
 
 export function HotkeyRecorder({ value, onChange, isMac }: HotkeyRecorderProps) {
   const [recording, setRecording] = React.useState(false);
-  const [editingRaw, setEditingRaw] = React.useState(false);
+  const [draft, setDraft] = React.useState<string | null>(null);
   const inputRef = React.useRef<HTMLInputElement | null>(null);
 
   React.useEffect(() => {
@@ -43,14 +44,22 @@ export function HotkeyRecorder({ value, onChange, isMac }: HotkeyRecorderProps) 
     };
   }, [recording, onChange, isMac]);
 
+  const isEditing = draft !== null;
   React.useEffect(() => {
-    if (editingRaw) {
+    if (isEditing) {
       inputRef.current?.focus();
       inputRef.current?.select();
     }
-  }, [editingRaw]);
+  }, [isEditing]);
 
-  if (editingRaw) {
+  if (draft !== null) {
+    const commitDraft = () => {
+      const typed = draft.trim();
+      setDraft(null);
+      if (typed && typed !== value) {
+        onChange(typed);
+      }
+    };
     return (
       <div className="hotkey-wrap">
         <input
@@ -58,14 +67,15 @@ export function HotkeyRecorder({ value, onChange, isMac }: HotkeyRecorderProps) 
           type="text"
           className="text-input hotkey-raw-input"
           spellCheck={false}
-          value={value}
-          aria-label="Dictation hotkey"
-          onChange={(e) => onChange(e.target.value)}
-          onBlur={() => setEditingRaw(false)}
+          value={draft}
+          aria-label={tr("Сочетание клавиш текстом", "Shortcut as text")}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={commitDraft}
           onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === "Escape") {
-              e.preventDefault();
-              setEditingRaw(false);
+            if (e.key === "Enter") {
+              commitDraft();
+            } else if (e.key === "Escape") {
+              setDraft(null);
             }
           }}
         />
@@ -81,10 +91,14 @@ export function HotkeyRecorder({ value, onChange, isMac }: HotkeyRecorderProps) 
         type="button"
         className={`hotkey-recorder ${recording ? "is-recording" : ""}`}
         onClick={() => setRecording((prev) => !prev)}
-        aria-label={recording ? "Press new shortcut, or Escape to cancel" : `Change hotkey (${value})`}
+        aria-label={
+          recording
+            ? tr("Нажмите новое сочетание или Esc", "Press the new shortcut or Esc")
+            : tr(`Изменить сочетание ${value}`, `Change shortcut ${value}`)
+        }
       >
         {recording ? (
-          <span className="hotkey-prompt">Press shortcut…</span>
+          <span className="hotkey-prompt">{tr("Нажмите сочетание…", "Press shortcut…")}</span>
         ) : tokens.length > 0 ? (
           <span className="keycaps" aria-hidden="true">
             {tokens.map((token, idx) => (
@@ -94,7 +108,7 @@ export function HotkeyRecorder({ value, onChange, isMac }: HotkeyRecorderProps) 
             ))}
           </span>
         ) : (
-          <span className="hotkey-prompt">Set shortcut</span>
+          <span className="hotkey-prompt">{tr("Задать", "Set shortcut")}</span>
         )}
       </button>
       <button
@@ -102,10 +116,10 @@ export function HotkeyRecorder({ value, onChange, isMac }: HotkeyRecorderProps) 
         className="icon-subtle-btn"
         onClick={() => {
           setRecording(false);
-          setEditingRaw(true);
+          setDraft(value);
         }}
-        aria-label="Edit hotkey as text"
-        title="Type shortcut manually"
+        aria-label={tr("Ввести сочетание текстом", "Type the shortcut")}
+        title={tr("Ввести сочетание текстом", "Type the shortcut")}
       >
         <svg viewBox="0 0 16 16" aria-hidden="true">
           <path d="M11.4 2.6l2 2L5.5 12.5 3 13l.5-2.5z" />

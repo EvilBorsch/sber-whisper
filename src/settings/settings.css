@@ -18,73 +18,27 @@ body,
   background: var(--canvas);
 }
 
-.loading-state {
-  margin: auto;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--text-secondary);
-  font-size: var(--text-sm);
-}
-
-/* Верхняя панель окна: draggable для Overlay titleBarStyle */
+/* Верхняя панель: на macOS окно тащат за неё, а слева стоят системные кнопки окна */
 .settings-header {
   flex: none;
-  padding: 22px 20px 12px;
+  padding: 14px 20px 12px;
   display: flex;
   flex-direction: column;
   gap: 12px;
   border-bottom: 1px solid var(--separator);
-  background: var(--canvas);
   user-select: none;
 }
 
-.title-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.app-glyph {
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
-  background: var(--accent);
-  color: var(--text-on-accent);
-  display: grid;
-  place-items: center;
-  flex: none;
-  box-shadow: 0 2px 6px -1px color-mix(in srgb, var(--accent) 42%, transparent);
-}
-
-.app-glyph svg {
-  width: 16px;
-  height: 16px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.8;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.title-text {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  min-width: 0;
-}
-
-.title-row h1 {
+.settings-header h1 {
   margin: 0;
-  font-size: var(--text-lg);
+  font-size: var(--text-sm);
   font-weight: 600;
-  letter-spacing: -0.02em;
-  color: var(--text-primary);
+  line-height: 1.2;
+  text-align: center;
 }
 
-.title-subtitle {
-  font-size: var(--text-xs);
-  color: var(--text-secondary);
+.settings-header.is-mac {
+  padding-top: 7px;
 }
 
 /* Сегментная навигация с плавающим стеклом-индикатором */
@@ -136,13 +90,6 @@ body,
 }
 
 /* Прокручиваемое тело настроек */
-.settings-form {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-height: 0;
-}
-
 .settings-body {
   flex: 1;
   min-height: 0;
@@ -217,19 +164,11 @@ body,
 .engine-bar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 12px;
   padding: 10px 14px;
   border-radius: var(--radius-lg);
   background: var(--surface);
   border: 1px solid var(--separator);
-}
-
-.engine-left {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
 }
 
 .engine-dot {
@@ -254,6 +193,7 @@ body,
   flex-direction: column;
   gap: 1px;
   min-width: 0;
+  flex: 1;
 }
 
 .engine-title {
@@ -268,13 +208,6 @@ body,
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.engine-right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: none;
 }
 
 .latency-pill {
@@ -325,13 +258,6 @@ body,
 }
 
 /* Поля ввода, select и stepper */
-.select-wrap {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
 .select-input,
 .text-input {
   border: 1px solid var(--input-border);
@@ -419,13 +345,6 @@ body,
   font-size: var(--text-sm);
   font-weight: 500;
   text-align: center;
-  -moz-appearance: textfield;
-}
-
-.stepper-input::-webkit-inner-spin-button,
-.stepper-input::-webkit-outer-spin-button {
-  -webkit-appearance: none;
-  margin: 0;
 }
 
 .stepper-unit {
@@ -599,157 +518,71 @@ body,
   stroke-linejoin: round;
 }
 
-/* Статус доступности */
-.a11y-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: var(--text-xs);
-  font-weight: 600;
-  padding: 4px 9px;
-  border-radius: var(--radius-pill);
-  flex: none;
-}
-
-.a11y-status.is-granted {
-  color: var(--semantic-success-text);
-  background: color-mix(in srgb, var(--semantic-success) 14%, transparent);
-}
-
-.a11y-status.is-needed {
-  color: var(--semantic-warning-text);
-  background: color-mix(in srgb, var(--semantic-warning) 16%, transparent);
-}
-
-.a11y-status svg {
-  width: 13px;
-  height: 13px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.a11y-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-/* Онбординг разрешений macOS */
-.title-sub {
-  font-size: var(--text-sm);
-  font-weight: 500;
-  color: var(--text-secondary);
-}
-
+/* Экран доступов macOS */
 .permissions-body {
-  gap: 12px;
+  justify-content: center;
 }
 
 .permissions-intro {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
   padding: 0 4px;
 }
 
 .permissions-intro h2 {
-  margin: 0;
-  font-size: var(--text-md);
+  margin: 0 0 4px;
+  font-size: 1.25rem;
   font-weight: 600;
-  color: var(--text-primary);
+  letter-spacing: -0.015em;
 }
 
 .permissions-intro p {
   margin: 0;
   font-size: var(--text-sm);
-  line-height: 1.4;
   color: var(--text-secondary);
 }
 
-.permission-card {
+.permissions-help {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 14px;
-  border-radius: var(--radius-lg);
-  background: var(--surface);
-  border: 1px solid var(--separator);
+  gap: 8px;
+  padding: 0 4px;
 }
 
-.permission-head {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
+.permissions-help p {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  color: var(--text-secondary);
 }
 
-.permission-glyph {
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
+.access-granted {
   flex: none;
-  display: grid;
-  place-items: center;
-  background: var(--accent-soft);
-  color: var(--accent-text);
-}
-
-.permission-card.is-granted .permission-glyph {
-  background: color-mix(in srgb, var(--semantic-success) 14%, transparent);
+  font-size: var(--text-sm);
+  font-weight: 500;
   color: var(--semantic-success-text);
 }
 
-.permission-glyph svg {
-  width: 16px;
-  height: 16px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.7;
-  stroke-linecap: round;
-  stroke-linejoin: round;
+.link-btn {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-text);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
 }
 
-.permission-meta {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  flex: 1;
+.link-btn:hover {
+  text-decoration: underline;
 }
 
-.permission-title {
-  font-size: var(--text-base);
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.permission-desc {
-  font-size: var(--text-xs);
-  line-height: 1.4;
-  color: var(--text-secondary);
-}
-
-.permission-steps {
+.save-error {
   margin: 0;
-  padding-left: 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
+  padding: 9px 14px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--semantic-error) 12%, transparent);
+  color: var(--semantic-error-text);
   font-size: var(--text-sm);
   line-height: 1.4;
-  color: var(--text-secondary);
-}
-
-.permission-steps strong {
-  color: var(--text-primary);
-  font-weight: 600;
-}
-
-.permission-action {
-  align-self: flex-start;
 }
 
 /* Игнорируемые приложения: чипы + инлайн-ввод */
@@ -799,12 +632,6 @@ body,
   stroke-width: 2;
   stroke-linecap: round;
   fill: none;
-}
-
-.empty-chips {
-  margin: 0;
-  font-size: var(--text-xs);
-  color: var(--text-secondary);
 }
 
 .add-app-row {
@@ -865,58 +692,6 @@ body,
 
 .btn-secondary:hover:not(:disabled) {
   background: var(--surface-hover);
-}
-
-/* Футер окна */
-.settings-footer {
-  flex: none;
-  padding: 12px 20px;
-  border-top: 1px solid var(--separator);
-  background: var(--canvas);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.save-status {
-  margin: 0;
-  font-size: var(--text-xs);
-  font-weight: 500;
-  min-height: 16px;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.save-status.is-ok {
-  color: var(--semantic-success-text);
-}
-
-.save-status.is-error {
-  color: var(--semantic-error-text);
-}
-
-.save-status svg {
-  width: 13px;
-  height: 13px;
-  flex: none;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.footer-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: none;
 }
 
 @keyframes pulse-soft {

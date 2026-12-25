@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use sber_whisper_core::{estimate_single_line_caret_rect, FocusedInput, MonitorBounds, ScreenRect};
+use sber_whisper_core::{FocusedInput, MonitorBounds, ScreenRect};
 use tauri::WebviewWindow;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
@@ -32,15 +32,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
-use super::{AccessibilityStatus, FocusSample};
+use super::FocusSample;
+use crate::i18n::tr;
 
-pub fn check_accessibility_status() -> AccessibilityStatus {
-    AccessibilityStatus {
-        granted: true,
-        can_request: false,
-        platform: "windows".to_string(),
-        detail: "Windows UI Automation is available without additional permissions.".to_string(),
-    }
+pub fn accessibility_problem() -> Option<&'static str> {
+    None
 }
 
 pub fn open_accessibility_settings() -> Result<(), String> {
@@ -75,6 +71,23 @@ pub fn configure_non_activating_window(window: &WebviewWindow) {
     }
 }
 
+pub fn set_window_frame(window: &WebviewWindow, frame: ScreenRect) {
+    let Ok(raw_hwnd) = window.hwnd() else {
+        return;
+    };
+    let _ = unsafe {
+        SetWindowPos(
+            HWND(raw_hwnd.0),
+            None,
+            frame.x,
+            frame.y,
+            frame.width,
+            frame.height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+}
+
 pub struct FocusPoller {
     uia: Option<IUIAutomation>,
     com_initialized: bool,
@@ -105,7 +118,11 @@ impl FocusPoller {
             return None;
         }
 
-        let is_password = unsafe { elem.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) };
+        let is_password = unsafe {
+            elem.CurrentIsPassword()
+                .map(|b| b.as_bool())
+                .unwrap_or(false)
+        };
         let control_type = unsafe { elem.CurrentControlType().ok()? };
 
         let value_pattern = unsafe {
@@ -136,22 +153,7 @@ impl FocusPoller {
 
         let (rect, monitor, scale) = physical_rect_and_monitor(raw_rect);
         let caret = if is_editable && !is_password {
-            query_caret_rect(&elem, rect, scale)
-                .or_else(query_win32_caret_rect)
-                .or_else(|| {
-                    if control_type == UIA_EditControlTypeId
-                        || control_type == UIA_ComboBoxControlTypeId
-                    {
-                        let value = value_pattern
-                            .as_ref()
-                            .and_then(|vp| unsafe { vp.CurrentValue().ok() })
-                            .map(|b| b.to_string())
-                            .unwrap_or_default();
-                        estimate_single_line_caret_rect(rect, &value, scale)
-                    } else {
-                        None
-                    }
-                })
+            query_caret_rect(&elem, rect, scale).or_else(query_win32_caret_rect)
         } else {
             None
         };
@@ -159,7 +161,7 @@ impl FocusPoller {
         Some(FocusSample {
             input: FocusedInput {
                 rect,
-                caret,
+                cursor: caret.map(|c| (c.x as i64, c.y as i64)),
                 app_name,
                 pid,
                 is_editable,
@@ -233,15 +235,15 @@ fn is_usable_uia_rect(
         return false;
     }
     let pad = 48.0 * scale;
-    let in_x = left >= input_rect.x as f64 - pad
-        && left <= (input_rect.x + input_rect.width) as f64 + pad;
-    let in_y = top >= input_rect.y as f64 - pad
-        && top <= (input_rect.y + input_rect.height) as f64 + pad;
+    let in_x =
+        left >= input_rect.x as f64 - pad && left <= (input_rect.x + input_rect.width) as f64 + pad;
+    let in_y =
+        top >= input_rect.y as f64 - pad && top <= (input_rect.y + input_rect.height) as f64 + pad;
     in_x && in_y
 }
 
 // Chromium/Electron для свёрнутого диапазона часто отдают пустой массив прямоугольников
-// или прямоугольник на всю ширину поля, поэтому проверяем соседние символы и текст до каретки.
+// или прямоугольник на всю ширину поля, поэтому проверяем соседние символы.
 fn caret_rect_from_text_range(
     range: &IUIAutomationTextRange,
     input_rect: ScreenRect,
@@ -326,7 +328,7 @@ fn caret_rect_from_text_range(
                         });
                     }
                 }
-                return estimate_single_line_caret_rect(input_rect, "", scale);
+                return None;
             }
 
             if moved_next == 0 {
@@ -340,24 +342,6 @@ fn caret_rect_from_text_range(
                             width: 2,
                             height: height.max(min_line_h).round() as i32,
                         });
-                    }
-                }
-            }
-
-            if unsafe {
-                line_range.MoveEndpointByRange(
-                    TextPatternRangeEndpoint_End,
-                    range,
-                    TextPatternRangeEndpoint_Start,
-                )
-            }
-            .is_ok()
-            {
-                if let Ok(prefix) = unsafe { line_range.GetText(256) } {
-                    if let Some(est) =
-                        estimate_single_line_caret_rect(input_rect, &prefix.to_string(), scale)
-                    {
-                        return Some(est);
                     }
                 }
             }

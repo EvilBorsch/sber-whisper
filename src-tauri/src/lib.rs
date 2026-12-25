@@ -1,32 +1,33 @@
 mod accessibility;
+mod i18n;
+mod overlay;
 mod paste;
 mod permissions;
 mod sidecar;
-#[cfg(target_os = "macos")]
-mod tray_menu;
+mod tray;
+mod updates;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Local;
 use sber_whisper_core::{
     parse_settings_json, validate_settings, AppSettings, DictationMachine, InputTriggerController,
-    MachineEffect, RuntimeStatus,
+    MachineEffect, RecentTranscripts, RuntimeStatus, TriggerDecision,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-#[cfg(not(target_os = "macos"))]
-use tauri::menu::{Menu, MenuItem};
-use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as _};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
 
-use accessibility::{AccessibilityStatus, TriggerStatePayload};
+use i18n::{is_russian, tr};
+pub use overlay::{hide_popup_inner, show_popup};
+use permissions::Permission;
 use sidecar::{
     cancel_current_command, cleanup_sidecar, ensure_sidecar_running, is_sidecar_running,
     list_devices_command, send_sidecar_command, sidecar_config_command, start_recording_command,
@@ -36,11 +37,8 @@ use sidecar::{
 const SETTINGS_FILE_NAME: &str = "app_settings.json";
 const APP_LOG_NAME: &str = "app.log";
 const LOG_ROTATE_SIZE_BYTES: u64 = 2 * 1024 * 1024;
-#[cfg(not(target_os = "macos"))]
-const TRAY_ICON: tauri::image::Image<'_> = tauri::include_image!("./icons/32x32.png");
-#[cfg(target_os = "macos")]
-const TRAY_ICON_TEMPLATE: tauri::image::Image<'_> =
-    tauri::include_image!("./icons/tray-template.png");
+// Столько кнопка показывает итог диктовки, прежде чем снова реагировать на набор текста.
+const RESULT_HOLD: Duration = Duration::from_millis(900);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioDevice {
@@ -56,7 +54,12 @@ pub(crate) struct SharedState {
     pub(crate) trigger_controller: Mutex<InputTriggerController>,
     pub(crate) device_waiters: Mutex<Vec<mpsc::Sender<Vec<AudioDevice>>>>,
     pub(crate) clipboard: Mutex<Option<arboard::Clipboard>>,
-    pub(crate) trigger_visible: AtomicBool,
+    pub(crate) button: Mutex<overlay::ButtonState>,
+    pub(crate) tray: Mutex<Option<tray::Tray>>,
+    pub(crate) recent: Mutex<RecentTranscripts>,
+    pub(crate) last_dictation: Mutex<Option<SystemTime>>,
+    // true, пока Esc перехвачен для отмены диктовки. Главный поток этот замок не берёт.
+    cancel_shortcut_active: Mutex<bool>,
     pub(crate) accessibility_stop: Mutex<Option<mpsc::Sender<()>>>,
     pub(crate) accessibility_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     pub(crate) shutdown: AtomicBool,
@@ -76,7 +79,11 @@ impl SharedState {
             trigger_controller: Mutex::new(controller),
             device_waiters: Mutex::new(Vec::new()),
             clipboard: Mutex::new(None),
-            trigger_visible: AtomicBool::new(false),
+            button: Mutex::default(),
+            tray: Mutex::new(None),
+            recent: Mutex::default(),
+            last_dictation: Mutex::new(None),
+            cancel_shortcut_active: Mutex::new(false),
             accessibility_stop: Mutex::new(None),
             accessibility_thread: Mutex::new(None),
             shutdown: AtomicBool::new(false),
@@ -169,192 +176,80 @@ fn parse_shortcut(hotkey: &str) -> Result<Shortcut, String> {
         .map_err(|e| format!("invalid hotkey '{hotkey}': {e}"))
 }
 
-fn register_shortcut(app: &AppHandle, hotkey: &str) -> Result<(), String> {
-    let shortcut = parse_shortcut(hotkey)?;
-    let manager = app.global_shortcut();
-    manager
-        .unregister_all()
-        .map_err(|e| format!("failed to unregister shortcuts: {e}"))?;
-    manager
-        .register(shortcut)
-        .map_err(|e| format!("failed to register shortcut: {e}"))?;
-    Ok(())
+// Esc отменяет диктовку, а в остальное время остаётся обычной клавишей.
+fn sync_cancel_shortcut(app: &AppHandle) {
+    let app = app.clone();
+    // Плагин ждёт ответа главного потока, поэтому регистрируем в отдельном.
+    std::thread::spawn(move || {
+        let shared = app.state::<SharedState>();
+        let Ok(mut active) = shared.cancel_shortcut_active.lock() else {
+            return;
+        };
+        let dictating = shared.machine.lock().is_ok_and(|m| m.is_active());
+        if *active == dictating {
+            return;
+        }
+        let escape = Shortcut::new(None, Code::Escape);
+        let manager = app.global_shortcut();
+        let result = if dictating {
+            manager.register(escape)
+        } else {
+            manager.unregister(escape)
+        };
+        match result {
+            Ok(()) => *active = dictating,
+            Err(e) => log_line(&app, &format!("Esc shortcut update failed: {e}")),
+        }
+    });
+}
+
+fn handle_shortcut(app: &AppHandle, shortcut: &Shortcut) {
+    let hotkey = {
+        let shared = app.state::<SharedState>();
+        let hotkey = shared.settings.lock().map(|s| s.hotkey.clone());
+        hotkey.unwrap_or_default()
+    };
+    if parse_shortcut(&hotkey).as_ref() == Ok(shortcut) {
+        handle_hotkey_toggle(app);
+    } else {
+        advance(app, DictationMachine::on_cancel);
+    }
 }
 
 pub(crate) fn emit_asr_event(app: &AppHandle, payload: &Value) {
-    if payload.get("event") == Some(&Value::String("error".to_string())) {
-        show_popup(app);
+    match payload.get("event").and_then(Value::as_str) {
+        Some("error") => show_popup(app),
+        Some("final_transcript" | "text_inserted") => {
+            let shared = app.state::<SharedState>();
+            if let Ok(mut ctrl) = shared.trigger_controller.lock() {
+                ctrl.hold(Instant::now() + RESULT_HOLD);
+            };
+        }
+        _ => {}
     }
     let _ = app.emit("asr_event", payload.clone());
 }
 
-fn popup_window<R: Runtime>(app: &AppHandle<R>) -> Result<WebviewWindow<R>, String> {
-    app.get_webview_window("popup")
-        .ok_or_else(|| "popup window not found".to_string())
-}
-
-fn trigger_window<R: Runtime>(app: &AppHandle<R>) -> Result<WebviewWindow<R>, String> {
-    app.get_webview_window("trigger")
-        .ok_or_else(|| "trigger window not found".to_string())
-}
-
-fn settings_window<R: Runtime>(app: &AppHandle<R>) -> Result<WebviewWindow<R>, String> {
+fn settings_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     app.get_webview_window("settings")
         .ok_or_else(|| "settings window not found".to_string())
 }
 
-// Ставит пилюлю по центру внизу рабочей области (над Dock / панелью задач).
-fn position_popup<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    let popup = popup_window(app)?;
-    let monitor = popup
-        .current_monitor()
-        .map_err(|e| format!("failed to read monitor: {e}"))?
-        .ok_or_else(|| "no monitor found".to_string())?;
-
-    let scale = monitor.scale_factor();
-    let work_area = monitor.work_area();
-    let popup_size = popup
-        .outer_size()
-        .map_err(|e| format!("failed to read popup size: {e}"))?;
-
-    let x =
-        work_area.position.x as f64 + (work_area.size.width as f64 - popup_size.width as f64) / 2.0;
-    let y = work_area.position.y as f64 + work_area.size.height as f64
-        - popup_size.height as f64
-        - 12.0 * scale;
-
-    popup
-        .set_position(tauri::Position::Logical(tauri::LogicalPosition::new(
-            x / scale,
-            y / scale,
-        )))
-        .map_err(|e| format!("failed to set popup position: {e}"))?;
-
-    Ok(())
-}
-
-pub fn show_popup(app: &AppHandle) {
-    if let Ok(popup) = popup_window(app) {
-        if let Err(e) = position_popup(app) {
-            log_line(app, &format!("popup positioning error: {e}"));
-        }
-
-        // После сна/suspension WebView2 на Windows может держать страницу скрытой даже при visible контроллере.
-        // Сброс false -> true восстанавливает отрисовку без перехвата фокуса.
-        #[cfg(target_os = "windows")]
-        {
-            let webview: &tauri::Webview = popup.as_ref();
-            if let Err(e) = webview.hide() {
-                log_line(app, &format!("popup webview visibility reset error: {e}"));
-            }
-        }
-
-        if let Err(e) = popup.show() {
-            log_line(app, &format!("popup show error: {e}"));
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            let webview: &tauri::Webview = popup.as_ref();
-            if let Err(e) = webview.show() {
-                log_line(app, &format!("popup webview show error: {e}"));
-            }
-        }
-    }
-}
-
-pub fn hide_popup_inner(app: &AppHandle) -> Result<(), String> {
-    let popup = popup_window(app)?;
-    #[cfg(target_os = "windows")]
-    {
-        let webview: &tauri::Webview = popup.as_ref();
-        if let Err(e) = webview.hide() {
-            log_line(app, &format!("popup webview hide error: {e}"));
-        }
-    }
-    popup
-        .hide()
-        .map_err(|e| format!("failed to hide popup: {e}"))?;
-    Ok(())
-}
-
-fn current_trigger_mode(app: &AppHandle) -> &'static str {
+// Единственное место, где меняется состояние диктовки: вслед за фазой обновляются кнопка, Esc и меню.
+fn advance(app: &AppHandle, step: impl FnOnce(&mut DictationMachine) -> Vec<MachineEffect>) {
     let shared = app.state::<SharedState>();
-    let phase = shared
-        .machine
-        .lock()
-        .map(|m| m.phase)
-        .unwrap_or(sber_whisper_core::DictationPhase::Idle);
-    match phase {
-        sber_whisper_core::DictationPhase::Idle => "idle",
-        sber_whisper_core::DictationPhase::Starting
-        | sber_whisper_core::DictationPhase::Recording => "recording",
-        sber_whisper_core::DictationPhase::Transcribing => "transcribing",
+    let (effects, phase_changed) = {
+        let mut machine = shared.machine.lock().unwrap_or_else(|e| e.into_inner());
+        let before = machine.phase;
+        let effects = step(&mut machine);
+        (effects, machine.phase != before)
+    };
+    if phase_changed {
+        overlay::refresh_button(app);
+        sync_cancel_shortcut(app);
+        tray::refresh(app);
     }
-}
-
-pub(crate) fn show_trigger_window(app: &AppHandle, x: i32, y: i32, app_name: &str) {
-    if let Ok(trigger) = trigger_window(app) {
-        let was_visible = trigger.is_visible().unwrap_or(false);
-        #[cfg(target_os = "windows")]
-        let pos = tauri::Position::Physical(tauri::PhysicalPosition::new(x, y));
-        #[cfg(not(target_os = "windows"))]
-        let pos = tauri::Position::Logical(tauri::LogicalPosition::new(x as f64, y as f64));
-        let _ = trigger.set_position(pos);
-
-        if !was_visible {
-            #[cfg(target_os = "windows")]
-            {
-                let webview: &tauri::Webview = trigger.as_ref();
-                let _ = webview.hide();
-            }
-            let _ = trigger.show();
-            #[cfg(target_os = "windows")]
-            {
-                let webview: &tauri::Webview = trigger.as_ref();
-                let _ = webview.show();
-            }
-        }
-
-        app.state::<SharedState>()
-            .trigger_visible
-            .store(true, Ordering::SeqCst);
-
-        accessibility::emit_trigger_state(
-            app,
-            &TriggerStatePayload {
-                visible: true,
-                mode: current_trigger_mode(app).to_string(),
-                app_name: app_name.to_string(),
-                x,
-                y,
-            },
-        );
-    }
-}
-
-pub(crate) fn hide_trigger_window(app: &AppHandle) {
-    if let Ok(trigger) = trigger_window(app) {
-        #[cfg(target_os = "windows")]
-        {
-            let webview: &tauri::Webview = trigger.as_ref();
-            let _ = webview.hide();
-        }
-        let _ = trigger.hide();
-    }
-    app.state::<SharedState>()
-        .trigger_visible
-        .store(false, Ordering::SeqCst);
-    accessibility::emit_trigger_state(
-        app,
-        &TriggerStatePayload {
-            visible: false,
-            mode: "idle".to_string(),
-            app_name: String::new(),
-            x: 0,
-            y: 0,
-        },
-    );
+    execute_effects(app, effects);
 }
 
 fn execute_effects(app: &AppHandle, effects: Vec<MachineEffect>) {
@@ -371,7 +266,7 @@ fn execute_effects(app: &AppHandle, effects: Vec<MachineEffect>) {
     for effect in effects {
         match effect {
             MachineEffect::ShowPopup => show_popup(app),
-            MachineEffect::HideTrigger => hide_trigger_window(app),
+            MachineEffect::HideTrigger => overlay::place_button(app, TriggerDecision::Hide),
             MachineEffect::EmitAsrEvent(payload) => emit_asr_event(app, &payload),
             MachineEffect::SendStartRecording { session_id } => {
                 let cmd = start_recording_command(session_id, input_device.as_deref());
@@ -395,6 +290,16 @@ fn execute_effects(app: &AppHandle, effects: Vec<MachineEffect>) {
                 }
             }
             MachineEffect::InsertTranscript { session_id, text } => {
+                {
+                    let shared = app.state::<SharedState>();
+                    if let Ok(mut recent) = shared.recent.lock() {
+                        recent.push(&text);
+                    }
+                    if let Ok(mut last_dictation) = shared.last_dictation.lock() {
+                        *last_dictation = Some(SystemTime::now());
+                    };
+                }
+                tray::refresh(app);
                 let app_handle = app.clone();
                 std::thread::spawn(move || {
                     paste::insert_transcript(&app_handle, session_id, &text);
@@ -407,18 +312,7 @@ fn execute_effects(app: &AppHandle, effects: Vec<MachineEffect>) {
 fn send_command_with_recovery(app: &AppHandle, session_id: Option<u64>, payload: Value) {
     if let Err(err) = send_sidecar_command(app, payload) {
         log_line(app, &format!("sidecar command failed: {err}"));
-        let effects = {
-            let shared = app.state::<SharedState>();
-            let next = match shared.machine.lock() {
-                Ok(mut m) => m.on_command_failed(session_id, err),
-                Err(_) => vec![MachineEffect::EmitAsrEvent(json!({
-                    "event": "error",
-                    "message": err,
-                }))],
-            };
-            next
-        };
-        execute_effects(app, effects);
+        advance(app, |m| m.on_command_failed(session_id, err));
     }
 }
 
@@ -441,39 +335,15 @@ pub(crate) fn handle_sidecar_event(app: &AppHandle, payload: Value) {
         }
     }
 
-    let effects = {
-        let shared = app.state::<SharedState>();
-        let next = match shared.machine.lock() {
-            Ok(mut m) => m.on_sidecar_event(&payload),
-            Err(_) => vec![MachineEffect::EmitAsrEvent(payload)],
-        };
-        next
-    };
-    execute_effects(app, effects);
+    advance(app, |m| m.on_sidecar_event(&payload));
 }
 
 pub(crate) fn handle_sidecar_disconnected(app: &AppHandle) {
-    let effects = {
-        let shared = app.state::<SharedState>();
-        let next = match shared.machine.lock() {
-            Ok(mut m) => m.on_sidecar_disconnected(),
-            Err(_) => Vec::new(),
-        };
-        next
-    };
-    execute_effects(app, effects);
+    advance(app, DictationMachine::on_sidecar_disconnected);
 }
 
-fn handle_hotkey_toggle(app: &AppHandle) {
-    let effects = {
-        let shared = app.state::<SharedState>();
-        let next = match shared.machine.lock() {
-            Ok(mut m) => m.on_toggle(),
-            Err(_) => Vec::new(),
-        };
-        next
-    };
-    execute_effects(app, effects);
+pub(crate) fn handle_hotkey_toggle(app: &AppHandle) {
+    advance(app, DictationMachine::on_toggle);
 }
 
 #[tauri::command]
@@ -488,42 +358,58 @@ fn get_settings(app: AppHandle) -> Result<AppSettings, String> {
 
 #[tauri::command]
 fn save_settings(app: AppHandle, settings: AppSettings) -> Result<AppSettings, String> {
+    apply_settings(&app, settings)
+}
+
+pub(crate) fn apply_settings(
+    app: &AppHandle,
+    settings: AppSettings,
+) -> Result<AppSettings, String> {
     validate_settings(&settings)?;
-    parse_shortcut(settings.hotkey.trim())?;
+    let shortcut = parse_shortcut(&settings.hotkey)?;
 
     let shared = app.state::<SharedState>();
-    let prev_hotkey = shared
+    let previous = shared
         .settings
         .lock()
         .map_err(|_| "failed to lock settings mutex".to_string())?
-        .hotkey
         .clone();
 
-    if let Err(err) = register_shortcut(&app, settings.hotkey.trim()) {
-        if let Err(restore_err) = register_shortcut(&app, prev_hotkey.trim()) {
-            log_line(
-                &app,
-                &format!("failed to restore previous shortcut '{prev_hotkey}': {restore_err}"),
-            );
+    // Новое сочетание занимаем до того, как отпустить прежнее: при отказе пользователь не останется без клавиши.
+    let shortcuts = app.global_shortcut();
+    let hotkey_changed = !shortcuts.is_registered(shortcut);
+    if hotkey_changed {
+        shortcuts.register(shortcut).map_err(|e| {
+            log_line(app, &format!("failed to register shortcut: {e}"));
+            tr(
+                "Это сочетание уже занято другим приложением",
+                "This shortcut is already used by another app",
+            )
+        })?;
+    }
+
+    let stored = if settings.auto_launch == previous.auto_launch {
+        Ok(())
+    } else {
+        apply_autostart(app, settings.auto_launch)
+    }
+    .and_then(|()| save_settings_to_disk(app, &settings));
+    if let Err(e) = stored {
+        if hotkey_changed {
+            let _ = shortcuts.unregister(shortcut);
         }
-        return Err(err);
+        return Err(e);
     }
 
-    if let Err(err) = apply_autostart(&app, settings.auto_launch) {
-        let _ = register_shortcut(&app, prev_hotkey.trim());
-        return Err(err);
+    if hotkey_changed {
+        let released = parse_shortcut(&previous.hotkey)
+            .and_then(|old| shortcuts.unregister(old).map_err(|e| e.to_string()));
+        if let Err(e) = released {
+            log_line(app, &format!("previous shortcut was not released: {e}"));
+        }
     }
 
-    if let Err(err) = save_settings_to_disk(&app, &settings) {
-        let _ = register_shortcut(&app, prev_hotkey.trim());
-        return Err(err);
-    }
-
-    {
-        let mut guard = shared
-            .settings
-            .lock()
-            .map_err(|_| "failed to lock settings mutex".to_string())?;
+    if let Ok(mut guard) = shared.settings.lock() {
         *guard = settings.clone();
     }
     if let Ok(mut ctrl) = shared.trigger_controller.lock() {
@@ -532,15 +418,25 @@ fn save_settings(app: AppHandle, settings: AppSettings) -> Result<AppSettings, S
             &settings.input_trigger_ignored_apps,
         );
     }
-    if !settings.input_trigger_enabled {
-        hide_trigger_window(&app);
-    }
 
     let _ = app.emit("settings_updated", settings.clone());
-    send_command_with_recovery(&app, None, sidecar_config_command(&settings));
+    tray::refresh(app);
+    let sidecar_config = sidecar_config_command(&settings);
+    if sidecar_config != sidecar_config_command(&previous) {
+        send_command_with_recovery(app, None, sidecar_config);
+    }
 
-    log_line(&app, "settings updated");
+    log_line(app, "settings updated");
     Ok(settings)
+}
+
+#[tauri::command]
+fn get_language() -> &'static str {
+    if is_russian() {
+        "ru"
+    } else {
+        "en"
+    }
 }
 
 #[tauri::command]
@@ -576,15 +472,7 @@ fn hide_settings_window(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn cancel_current(app: AppHandle) {
-    let effects = {
-        let shared = app.state::<SharedState>();
-        let next = match shared.machine.lock() {
-            Ok(mut m) => m.on_cancel(),
-            Err(_) => Vec::new(),
-        };
-        next
-    };
-    execute_effects(&app, effects);
+    advance(&app, DictationMachine::on_cancel);
 }
 
 #[tauri::command]
@@ -593,16 +481,8 @@ fn toggle_dictation(app: AppHandle) {
 }
 
 #[tauri::command]
-fn start_dictation_from_trigger(app: AppHandle) {
-    let effects = {
-        let shared = app.state::<SharedState>();
-        let next = match shared.machine.lock() {
-            Ok(mut m) => m.on_start_from_trigger(),
-            Err(_) => Vec::new(),
-        };
-        next
-    };
-    execute_effects(&app, effects);
+fn press_mic_button(app: AppHandle) {
+    advance(&app, DictationMachine::on_button_press);
 }
 
 #[tauri::command]
@@ -611,7 +491,7 @@ fn dismiss_input_trigger(app: AppHandle) {
     if let Ok(mut ctrl) = shared.trigger_controller.lock() {
         ctrl.dismiss_current();
     }
-    hide_trigger_window(&app);
+    overlay::place_button(&app, TriggerDecision::Hide);
 }
 
 #[tauri::command]
@@ -637,18 +517,6 @@ async fn list_audio_devices(app: AppHandle) -> Result<Vec<AudioDevice>, String> 
 }
 
 #[tauri::command]
-async fn get_accessibility_status() -> Result<AccessibilityStatus, String> {
-    tauri::async_runtime::spawn_blocking(accessibility::check_accessibility_status)
-        .await
-        .map_err(|e| format!("failed to check accessibility status: {e}"))
-}
-
-#[tauri::command]
-fn open_accessibility_settings() -> Result<(), String> {
-    accessibility::open_accessibility_settings()
-}
-
-#[tauri::command]
 async fn get_permissions_status() -> Result<permissions::PermissionsStatus, String> {
     tauri::async_runtime::spawn_blocking(permissions::check_permissions_status)
         .await
@@ -656,8 +524,20 @@ async fn get_permissions_status() -> Result<permissions::PermissionsStatus, Stri
 }
 
 #[tauri::command]
-fn open_microphone_settings() -> Result<(), String> {
-    permissions::open_microphone_settings()
+fn request_permission(permission: Permission) -> Result<(), String> {
+    permission.request()
+}
+
+#[tauri::command]
+async fn reset_permission(app: AppHandle, permission: Permission) -> Result<(), String> {
+    log_line(&app, &format!("resetting permission {permission:?}"));
+    permission.reset(&app.config().identifier)?;
+    permission.request()
+}
+
+#[tauri::command]
+fn reveal_app() -> Result<(), String> {
+    permissions::reveal_app()
 }
 
 #[tauri::command]
@@ -675,96 +555,10 @@ fn init_sidecar(app: &AppHandle) {
     let shared = app.state::<SharedState>();
     if let Err(e) = ensure_sidecar_running(app, &shared) {
         log_line(app, &format!("failed to start sidecar at setup: {e}"));
-        emit_asr_event(app, &json!({ "event": "error", "message": e }));
-    }
-}
-
-fn build_tray(app: &AppHandle) -> Result<(), String> {
-    let builder = TrayIconBuilder::new().tooltip("Sber Whisper");
-
-    #[cfg(not(target_os = "macos"))]
-    let builder = {
-        let settings_item = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)
-            .map_err(|e| format!("failed to create settings menu item: {e}"))?;
-        let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)
-            .map_err(|e| format!("failed to create quit menu item: {e}"))?;
-        let menu = Menu::with_items(app, &[&settings_item, &quit_item])
-            .map_err(|e| format!("failed to create tray menu: {e}"))?;
-
-        builder
-            .icon(TRAY_ICON.clone())
-            .menu(&menu)
-            .show_menu_on_left_click(true)
-            .on_menu_event(|app, event| match event.id.as_ref() {
-                "settings" => {
-                    let _ = open_settings_window(app.clone());
-                }
-                "quit" => {
-                    app.exit(0);
-                }
-                _ => {}
-            })
-    };
-
-    // На macOS левый клик открывает окно с проверкой доступов, правый — нативное меню.
-    #[cfg(target_os = "macos")]
-    let builder = builder
-        .icon(TRAY_ICON_TEMPLATE.clone())
-        .icon_as_template(true)
-        .show_menu_on_left_click(false)
-        .on_tray_icon_event(|tray, event| {
-            if let tauri::tray::TrayIconEvent::Click {
-                button,
-                button_state: tauri::tray::MouseButtonState::Up,
-                ..
-            } = event
-            {
-                match button {
-                    tauri::tray::MouseButton::Left => {
-                        let _ = open_settings_window(tray.app_handle().clone());
-                    }
-                    tauri::tray::MouseButton::Right => tray_menu::show_context_menu(),
-                    _ => {}
-                }
-            }
-        });
-
-    let tray = builder
-        .build(app)
-        .map_err(|e| format!("failed to create tray icon: {e}"))?;
-
-    #[cfg(target_os = "macos")]
-    if let Ok(Some(status_item)) = tray.with_inner_tray_icon(|inner| {
-        inner
-            .ns_status_item()
-            .map(|item| &*item as *const _ as usize)
-    }) {
-        tray_menu::init(app, status_item);
-    }
-
-    // Tauri удаляет значок и может завершить приложение при освобождении дескриптора.
-    std::mem::forget(tray);
-
-    Ok(())
-}
-
-fn setup_windows(app: &AppHandle) {
-    if let Err(e) = hide_popup_inner(app) {
-        log_line(app, &format!("popup initial hide error: {e}"));
-    }
-    if let Ok(popup) = popup_window(app) {
-        let _ = popup.set_always_on_top(true);
-        accessibility::configure_non_activating_window(&popup);
-    }
-
-    if let Ok(trigger) = trigger_window(app) {
-        let _ = trigger.hide();
-        let _ = trigger.set_always_on_top(true);
-        accessibility::configure_non_activating_window(&trigger);
-    }
-
-    if let Ok(settings) = settings_window(app) {
-        let _ = settings.hide();
+        emit_asr_event(
+            app,
+            &json!({ "event": "error", "code": "service", "message": e }),
+        );
     }
 }
 
@@ -787,16 +581,24 @@ fn setup_app(app: &AppHandle) -> Result<(), String> {
         );
     }
 
-    setup_windows(app);
-    build_tray(app)?;
-    validate_settings(&settings)?;
-    if let Err(e) = register_shortcut(app, settings.hotkey.trim()) {
+    overlay::setup(app);
+    tray::build(app)?;
+    let registered = parse_shortcut(&settings.hotkey).and_then(|shortcut| {
+        app.global_shortcut()
+            .register(shortcut)
+            .map_err(|e| e.to_string())
+    });
+    if let Err(e) = registered {
         log_line(app, &format!("shortcut registration failed at setup: {e}"));
         emit_asr_event(
             app,
             &json!({
                 "event": "error",
-                "message": format!("Failed to register global hotkey '{}': {e}", settings.hotkey),
+                "message": if is_russian() {
+                    format!("Сочетание {} занято другим приложением. Выберите другое в настройках.", settings.hotkey)
+                } else {
+                    format!("{} is used by another app. Choose another shortcut in Settings.", settings.hotkey)
+                },
             }),
         );
     }
@@ -806,12 +608,16 @@ fn setup_app(app: &AppHandle) -> Result<(), String> {
 
     init_sidecar(app);
     accessibility::start_monitor(app.clone());
+    updates::start_background_updates(app);
 
     // Автозапуск передаёт --silent; ручной запуск на macOS сразу открывает окно с проверкой доступов.
     #[cfg(target_os = "macos")]
     if !std::env::args().any(|arg| arg == "--silent") {
         if let Err(e) = open_settings_window(app.clone()) {
-            log_line(app, &format!("failed to open settings window at launch: {e}"));
+            log_line(
+                app,
+                &format!("failed to open settings window at launch: {e}"),
+            );
         }
     }
 
@@ -824,12 +630,13 @@ fn setup_app(app: &AppHandle) -> Result<(), String> {
 pub fn run() {
     let mut app = tauri::Builder::default()
         .manage(SharedState::new(AppSettings::default()))
+        .manage(updates::UpdateState::default())
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
+                .with_handler(|app, shortcut, event| {
                     if event.state == ShortcutState::Pressed {
-                        handle_hotkey_toggle(app);
+                        handle_shortcut(app, shortcut);
                     }
                 })
                 .build(),
@@ -839,6 +646,7 @@ pub fn run() {
             Some(vec!["--silent"]),
         ))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             setup_app(app.handle()).map_err(|e| -> Box<dyn std::error::Error> {
                 Box::new(std::io::Error::other(e))
@@ -853,27 +661,24 @@ pub fn run() {
             hide_settings_window,
             cancel_current,
             toggle_dictation,
-            start_dictation_from_trigger,
+            press_mic_button,
             dismiss_input_trigger,
             list_audio_devices,
-            get_accessibility_status,
-            open_accessibility_settings,
+            get_language,
             get_permissions_status,
-            open_microphone_settings,
+            request_permission,
+            reset_permission,
+            reveal_app,
             get_runtime_status,
+            updates::get_update_status,
+            updates::check_for_updates,
+            updates::install_update,
         ])
         .on_window_event(|window, event| {
             if matches!(window.label(), "popup" | "trigger" | "settings") {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
                     let _ = window.hide();
-                    if window.label() == "trigger" {
-                        window
-                            .app_handle()
-                            .state::<SharedState>()
-                            .trigger_visible
-                            .store(false, Ordering::SeqCst);
-                    }
                 }
             }
         })

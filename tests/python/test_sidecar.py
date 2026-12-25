@@ -516,6 +516,40 @@ class SidecarTests(unittest.TestCase):
         self.assertEqual(attempted_devices, ["Disconnected Bluetooth", "Disconnected Bluetooth", None])
         self.assertNotIn("error", self.event_names())
 
+    def test_dictation_failures_carry_codes_for_localized_messages(self) -> None:
+        asr_service.STATE.model = self.fake_model
+
+        def denied_stream(**_kwargs):
+            raise RuntimeError("Error opening InputStream: Internal PortAudio error [PaErrorCode -9986]")
+
+        with patch.object(asr_service.sd, "InputStream", denied_stream):
+            asr_service.handle_command({"command": "start_recording", "session_id": 1})
+        self.assertEqual(self.wait_for_event("error")["code"], "microphone")
+
+        with asr_service.STATE.audio_lock:
+            asr_service.STATE.recording = True
+            asr_service.STATE.active_recording_session_id = 2
+        self.events.clear()
+        asr_service.handle_command({"command": "stop_and_transcribe", "session_id": 2})
+        self.assertEqual(self.wait_for_event("error")["code"], "no_audio")
+
+        def broken_model(*_args, **_kwargs):
+            raise RuntimeError("[ONNXRuntimeError] : 1 : FAIL : Non-zero status code returned")
+
+        self.events.clear()
+        with patch.object(self.fake_model, "recognize", broken_model):
+            asr_service.transcribe_worker([np.full(SR, 0.2, dtype=np.float32)], threading.Event(), session_id=3)
+        self.assertEqual(self.wait_for_event("error")["code"], "transcription")
+
+        def offline_download(*_args, **_kwargs):
+            raise ConnectionError("Cannot reach https://huggingface.co")
+
+        self.events.clear()
+        asr_service.STATE.model = None
+        with patch.object(asr_service.onnx_asr, "load_model", offline_download):
+            asr_service.transcribe_worker([np.full(SR, 0.2, dtype=np.float32)], threading.Event(), session_id=4)
+        self.assertEqual(self.wait_for_event("error")["code"], "model")
+
     def test_start_recording_device_override_takes_precedence(self) -> None:
         asr_service.STATE.model = self.fake_model
         attempted_devices: list = []

@@ -1,4 +1,5 @@
 import type { AsrEvent } from "../shared/api";
+import { errorText } from "../shared/i18n";
 
 export type PopupView = "listening" | "loading" | "transcribing" | "inserted" | "empty" | "error";
 export type LoadingStage = "loading" | "downloading";
@@ -130,7 +131,7 @@ export function reducePopup(state: PopupState, event: AsrEvent, now = Date.now()
         loadingStage: "loading",
         recordingStartedAt: null,
         view: "error",
-        message: event.message ?? "Unexpected error",
+        message: errorText(event),
       };
 
     default:

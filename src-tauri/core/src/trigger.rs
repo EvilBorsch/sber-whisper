@@ -125,7 +125,7 @@ impl InputTriggerController {
         self.hold_until = None;
     }
 
-    // Держит кнопку на месте, чтобы пользователь успел увидеть результат диктовки.
+    // Замораживает кнопку как есть: видимая успевает показать результат, скрытая не мигает во время вставки.
     pub fn hold(&mut self, until: Instant) {
         self.hold_until = Some(until);
     }
@@ -138,9 +138,7 @@ impl InputTriggerController {
         now: Instant,
     ) -> TriggerDecision {
         if self.enabled && self.hold_until.is_some_and(|until| now < until) {
-            if let Some(shown) = self.last_shown.clone() {
-                return shown;
-            }
+            return self.last_shown.clone().unwrap_or(TriggerDecision::Hide);
         }
         self.hold_until = None;
 
@@ -463,10 +461,14 @@ mod tests {
         assert_eq!(desktop.poll_for(Some(&message), 800), shown);
         assert_eq!(desktop.poll_for(Some(&message), 200), TriggerDecision::Hide);
 
-        // Диктовка с клавиатуры: кнопки не было, удерживать нечего.
+        // Диктовка с клавиатуры: кнопки не было, и пока вставляется текст, она не должна мигнуть.
         let mut desktop = Desktop::new();
-        desktop.ctrl.hold(desktop.now + Duration::from_secs(1));
-        assert_eq!(desktop.poll(None), TriggerDecision::Hide);
+        let message = field(300, 800, 500, 36);
+        desktop.anchor_after_settling(&message);
+        desktop.poll(None);
+        desktop.ctrl.hold(desktop.now + Duration::from_millis(900));
+        assert_eq!(desktop.poll_for(Some(&message), 800), TriggerDecision::Hide);
+        desktop.anchor_after_settling(&message);
     }
 
     #[test]

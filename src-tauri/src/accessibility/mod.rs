@@ -1,13 +1,12 @@
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use sber_whisper_core::{FocusedInput, MonitorBounds, TriggerDecision};
-use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use sber_whisper_core::{FocusedInput, MonitorBounds, ScreenRect};
+use tauri::{AppHandle, Manager, WebviewWindow};
 
-use crate::{hide_trigger_window, show_trigger_window, SharedState};
+use crate::{overlay, SharedState};
 
 #[cfg(target_os = "windows")]
 mod windows;
@@ -24,25 +23,7 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux as platform;
 
-const POLL_INTERVAL_ACTIVE: Duration = Duration::from_millis(100);
-const POLL_INTERVAL_DISABLED: Duration = Duration::from_millis(400);
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AccessibilityStatus {
-    pub granted: bool,
-    pub can_request: bool,
-    pub platform: String,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TriggerStatePayload {
-    pub visible: bool,
-    pub mode: String,
-    pub app_name: String,
-    pub x: i32,
-    pub y: i32,
-}
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone)]
 pub(crate) struct FocusSample {
@@ -51,8 +32,9 @@ pub(crate) struct FocusSample {
     pub scale: f64,
 }
 
-pub fn check_accessibility_status() -> AccessibilityStatus {
-    platform::check_accessibility_status()
+// Что мешает видеть поля ввода; None, если всё в порядке.
+pub fn accessibility_problem() -> Option<&'static str> {
+    platform::accessibility_problem()
 }
 
 pub fn open_accessibility_settings() -> Result<(), String> {
@@ -68,8 +50,8 @@ pub fn configure_non_activating_window(window: &WebviewWindow) {
     platform::configure_non_activating_window(window);
 }
 
-pub fn emit_trigger_state(app: &AppHandle, payload: &TriggerStatePayload) {
-    let _ = app.emit("trigger_state", payload.clone());
+pub fn set_window_frame(window: &WebviewWindow, frame: ScreenRect) {
+    platform::set_window_frame(window, frame);
 }
 
 fn resolve_monitor_bounds(app: &AppHandle, input: &FocusedInput) -> Option<MonitorBounds> {
@@ -105,10 +87,7 @@ fn resolve_monitor_bounds(app: &AppHandle, input: &FocusedInput) -> Option<Monit
         }
     }
 
-    app.primary_monitor()
-        .ok()
-        .flatten()
-        .map(|m| to_bounds(&m))
+    app.primary_monitor().ok().flatten().map(|m| to_bounds(&m))
 }
 
 pub fn start_monitor(app: AppHandle) {
@@ -122,86 +101,43 @@ pub fn start_monitor(app: AppHandle) {
 
     let app_for_thread = app.clone();
     let handle = thread::spawn(move || {
+        let app = app_for_thread;
+        let shared = app.state::<SharedState>();
         let mut poller = platform::FocusPoller::new();
-        let mut last_decision = TriggerDecision::Hide;
 
-        loop {
-            let shared = app_for_thread.state::<SharedState>();
-            if shared.shutdown.load(Ordering::SeqCst) {
-                break;
-            }
-
+        while !shared.shutdown.load(Ordering::SeqCst) {
             let enabled = shared
                 .settings
                 .lock()
-                .map(|s| s.input_trigger_enabled)
-                .unwrap_or(false);
-
-            if !enabled {
-                if last_decision != TriggerDecision::Hide
-                    || shared.trigger_visible.load(Ordering::SeqCst)
-                {
-                    hide_trigger_window(&app_for_thread);
-                    last_decision = TriggerDecision::Hide;
-                }
-                match stop_rx.recv_timeout(POLL_INTERVAL_DISABLED) {
-                    Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
-                    Err(RecvTimeoutError::Timeout) => continue,
-                }
-            }
-
-            let dictation_active = shared
+                .is_ok_and(|settings| settings.input_trigger_enabled);
+            let (dictating, from_button) = shared
                 .machine
                 .lock()
-                .map(|m| m.is_active())
-                .unwrap_or(false);
+                .map(|m| (m.is_active(), m.started_from_button))
+                .unwrap_or_default();
 
-            let sample = if dictation_active {
-                None
-            } else {
-                poller.query()
-            };
-
-            let decision = {
-                match shared.trigger_controller.lock() {
-                    Ok(mut ctrl) => match &sample {
-                        Some(s) => {
-                            let monitor = s
-                                .monitor
-                                .or_else(|| resolve_monitor_bounds(&app_for_thread, &s.input));
-                            ctrl.evaluate_with_scale(
-                                Some(&s.input),
-                                monitor,
-                                dictation_active,
-                                s.scale,
-                            )
-                        }
-                        None => ctrl.evaluate(None, None, dictation_active),
-                    },
-                    Err(_) => TriggerDecision::Hide,
+            // Во время диктовки из кнопки она стоит на месте и работает как «Стоп».
+            if !(dictating && from_button) {
+                let sample = if enabled && !dictating {
+                    poller.query()
+                } else {
+                    None
+                };
+                let monitor = sample
+                    .as_ref()
+                    .and_then(|s| s.monitor.or_else(|| resolve_monitor_bounds(&app, &s.input)));
+                if let Ok(mut ctrl) = shared.trigger_controller.lock() {
+                    let decision = ctrl.evaluate(
+                        sample.as_ref().map(|s| &s.input),
+                        monitor,
+                        sample.as_ref().map_or(1.0, |s| s.scale),
+                        Instant::now(),
+                    );
+                    overlay::place_button(&app, decision);
                 }
-            };
-
-            // Сверяем с реальным флагом видимости, чтобы внешнее скрытие не рассинхронизировало монитор.
-            let is_visible = shared.trigger_visible.load(Ordering::SeqCst);
-            let needs_sync = match &decision {
-                TriggerDecision::Show { .. } => !is_visible || decision != last_decision,
-                TriggerDecision::Hide => is_visible || decision != last_decision,
-            };
-
-            if needs_sync {
-                match &decision {
-                    TriggerDecision::Show { x, y, app_name } => {
-                        show_trigger_window(&app_for_thread, *x, *y, app_name);
-                    }
-                    TriggerDecision::Hide => {
-                        hide_trigger_window(&app_for_thread);
-                    }
-                }
-                last_decision = decision;
             }
 
-            match stop_rx.recv_timeout(POLL_INTERVAL_ACTIVE) {
+            match stop_rx.recv_timeout(POLL_INTERVAL) {
                 Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {}
             }

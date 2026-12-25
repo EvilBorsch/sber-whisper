@@ -11,215 +11,182 @@ body,
   user-select: none;
 }
 
-.trigger-stage {
-  width: 100%;
-  height: 100%;
-  display: grid;
-  place-items: center;
+/* Окно растёт влево от правого края поля, поэтому всё содержимое прижато вправо.
+   Ширины капсулы заданы и в overlay.rs: окно шире её на 8px, по 4px под тень с каждой стороны. */
+#root {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  padding: 0 4px;
 }
 
-/* Внешняя область клика остаётся неподвижной, чтобы кнопка не дрожала на краю при наведении */
-.trigger-hit {
-  position: relative;
-  width: 34px;
-  height: 34px;
+.mic {
+  flex: none;
+  width: 24px;
+  height: 24px;
   padding: 0;
-  margin: 0;
   border: 0;
-  border-radius: 50%;
-  background: transparent;
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--mic-bg);
+  box-shadow: 0 0 0 0.5px var(--mic-outline);
+  color: var(--mic-icon);
+  font: 500 11px/1 var(--font-sans);
+  font-variant-numeric: tabular-nums;
   cursor: pointer;
-  display: grid;
-  place-items: center;
   opacity: 0;
-  transform: scale(0.84);
-  filter: blur(4px);
-  pointer-events: none;
-  transition:
-    opacity 180ms var(--ease-spring),
-    transform 200ms var(--ease-spring),
-    filter 180ms var(--ease-spring);
 }
 
-.trigger-hit.is-visible {
+.mic.is-visible {
   opacity: 1;
-  transform: scale(1);
-  filter: blur(0);
-  pointer-events: auto;
+  animation: mic-appear 140ms var(--ease-standard);
 }
 
-.trigger-disc {
-  width: 34px;
-  height: 34px;
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
-  border: 1.5px solid var(--glass-trigger-border);
-  background: var(--glass-trigger-bg);
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
-  box-shadow: var(--glass-trigger-shadow), var(--glass-specular);
-  color: var(--glass-trigger-icon);
-  opacity: 0.94;
-  transform: scale(1);
-  transition:
-    opacity 160ms var(--ease-spring),
-    transform 190ms var(--ease-spring),
-    background var(--duration-fast) var(--ease-standard),
-    border-color var(--duration-fast) var(--ease-standard),
-    color var(--duration-fast) var(--ease-standard),
-    box-shadow var(--duration-fast) var(--ease-standard);
-}
-
-.trigger-hit.is-visible .trigger-disc {
-  animation: trigger-nudge 420ms var(--ease-out-expo) backwards;
-}
-
-.trigger-hit.mode-idle:hover .trigger-disc,
-.trigger-hit.mode-idle:focus-visible .trigger-disc {
-  opacity: 1;
-  background: var(--accent-fill);
-  border-color: var(--accent-fill);
-  color: #ffffff;
-  box-shadow:
-    0 6px 16px -3px color-mix(in srgb, var(--accent-fill) 48%, rgba(0, 0, 0, 0.35)),
-    0 0 0 1px rgba(255, 255, 255, 0.24);
-  transform: scale(1.07);
-}
-
-/* Активная запись: кнопка превращается в красный Apple Stop прямо под курсором */
-.trigger-hit.mode-recording .trigger-disc {
-  opacity: 1;
-  background: var(--semantic-recording);
-  border-color: rgba(255, 255, 255, 0.28);
-  color: #ffffff;
-  box-shadow:
-    0 4px 14px -2px color-mix(in srgb, var(--semantic-recording) 58%, rgba(0, 0, 0, 0.36)),
-    0 0 0 2px color-mix(in srgb, var(--semantic-recording) 34%, transparent);
-  animation: stop-breathe 1.6s ease-in-out infinite;
-}
-
-.trigger-hit.mode-recording:hover .trigger-disc,
-.trigger-hit.mode-recording:focus-visible .trigger-disc {
-  background: color-mix(in srgb, var(--semantic-recording) 86%, #000000);
-  transform: scale(1.07);
-}
-
-/* Распознавание: компактный спиннер в синей капсуле */
-.trigger-hit.mode-transcribing .trigger-disc {
-  opacity: 1;
-  background: var(--accent-fill);
-  border-color: rgba(255, 255, 255, 0.24);
-  color: #ffffff;
-  box-shadow:
-    0 4px 14px -2px color-mix(in srgb, var(--accent-fill) 52%, rgba(0, 0, 0, 0.32)),
-    0 0 0 1px rgba(255, 255, 255, 0.22);
-}
-
-.trigger-hit:active .trigger-disc,
-.trigger-hit.is-pressed .trigger-disc {
-  opacity: 1;
-  transform: scale(0.93);
-}
-
-.trigger-mic {
-  width: 17px;
-  height: 17px;
+.mic svg {
+  width: 14px;
+  height: 14px;
   fill: none;
   stroke: currentColor;
-  stroke-width: 2;
+  stroke-width: 1.7;
   stroke-linecap: round;
   stroke-linejoin: round;
-  animation: glyph-in 160ms var(--ease-out-expo) both;
 }
 
-.trigger-stop {
+.mic.is-idle:hover {
+  background: var(--accent-fill);
+  color: var(--text-on-accent);
+}
+
+.mic:active {
+  filter: brightness(0.9);
+}
+
+.mic.is-recording,
+.mic.is-transcribing,
+.mic.is-finishing {
+  background: var(--mic-active-bg);
+  color: var(--mic-active-text);
+}
+
+.mic.is-recording {
+  width: 116px;
+  gap: 8px;
+  padding: 0 4px 0 10px;
+  justify-content: space-between;
+  animation: mic-grow 180ms var(--ease-out-expo);
+}
+
+.mic.is-transcribing {
+  width: 52px;
+}
+
+.mic.is-inserted {
+  color: var(--semantic-success-text);
+}
+
+.mic.is-inserted svg {
+  stroke-width: 2;
+}
+
+.bars {
+  display: flex;
+  align-items: center;
+  gap: 2.5px;
+  height: 14px;
+}
+
+.bars i {
+  width: 2.5px;
+  height: 100%;
+  border-radius: 2px;
+  background: currentColor;
+  transition: transform 90ms linear;
+}
+
+.elapsed {
+  flex: 1;
+  text-align: right;
+}
+
+.stop {
   width: 16px;
   height: 16px;
-  fill: currentColor;
-  animation: glyph-in 160ms var(--ease-out-expo) both;
+  border-radius: 50%;
+  background: var(--semantic-recording);
+  display: grid;
+  place-items: center;
 }
 
-.trigger-spinner {
-  width: 17px;
-  height: 17px;
-  stroke: currentColor;
-  stroke-width: 1.85;
-  stroke-linecap: round;
-  animation: trigger-spin 0.85s linear infinite;
+.stop::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 1.5px;
+  background: #ffffff;
 }
 
-@keyframes trigger-nudge {
-  0% {
-    border-color: var(--accent);
-  }
-
-  100% {
-    border-color: var(--glass-trigger-border);
-  }
+.dots {
+  display: flex;
+  gap: 4px;
 }
 
-@keyframes glyph-in {
+.dots i {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: dot-wave 1s ease-in-out infinite;
+}
+
+.dots i:nth-child(2) {
+  animation-delay: 140ms;
+}
+
+.dots i:nth-child(3) {
+  animation-delay: 280ms;
+}
+
+.is-finishing .dots {
+  gap: 2px;
+}
+
+@keyframes mic-appear {
   from {
     opacity: 0;
-    transform: scale(0.76);
-  }
-
-  to {
-    opacity: 1;
-    transform: scale(1);
   }
 }
 
-@keyframes stop-breathe {
+@keyframes mic-grow {
+  from {
+    width: 24px;
+  }
+}
+
+@keyframes dot-wave {
   0%,
+  60%,
   100% {
-    box-shadow:
-      0 4px 14px -2px color-mix(in srgb, var(--semantic-recording) 56%, rgba(0, 0, 0, 0.36)),
-      0 0 0 2px color-mix(in srgb, var(--semantic-recording) 30%, transparent);
+    opacity: 0.3;
   }
 
-  50% {
-    box-shadow:
-      0 4px 16px -2px color-mix(in srgb, var(--semantic-recording) 64%, rgba(0, 0, 0, 0.36)),
-      0 0 0 4px color-mix(in srgb, var(--semantic-recording) 22%, transparent);
-  }
-}
-
-@keyframes trigger-spin {
-  to {
-    transform: rotate(360deg);
+  30% {
+    opacity: 1;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .trigger-hit {
-    transform: none;
-    filter: none;
-    transition: opacity 120ms ease-out;
-  }
-
-  .trigger-hit.is-visible .trigger-disc,
-  .trigger-hit.mode-recording .trigger-disc,
-  .trigger-mic,
-  .trigger-stop {
+  .mic.is-visible,
+  .mic.is-recording {
     animation: none;
   }
 
-  .trigger-spinner {
-    animation-duration: 1.8s;
+  .bars i {
+    transition: none;
   }
 
-  .trigger-disc {
-    transition:
-      opacity 120ms ease-out,
-      background 120ms ease-out;
-  }
-
-  .trigger-hit:hover .trigger-disc,
-  .trigger-hit:focus-visible .trigger-disc,
-  .trigger-hit:active .trigger-disc,
-  .trigger-hit.is-pressed .trigger-disc {
-    transform: none;
+  .dots i {
+    animation-duration: 2s;
   }
 }

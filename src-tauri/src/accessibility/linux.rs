@@ -8,7 +8,8 @@ use sber_whisper_core::{FocusedInput, ScreenRect};
 use serde::Deserialize;
 use tauri::WebviewWindow;
 
-use super::{AccessibilityStatus, FocusSample};
+use super::FocusSample;
+use crate::i18n::tr;
 
 const HELPER_RESTART_COOLDOWN: Duration = Duration::from_secs(5);
 
@@ -112,7 +113,11 @@ struct LinuxFocusPayload {
 
 fn check_atspi_bus() -> bool {
     let gsettings_ok = Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", "toolkit-accessibility"])
+        .args([
+            "get",
+            "org.gnome.desktop.interface",
+            "toolkit-accessibility",
+        ])
         .output()
         .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
         .unwrap_or(false);
@@ -148,25 +153,19 @@ fn has_python_atspi() -> bool {
         .unwrap_or(false)
 }
 
-pub fn check_accessibility_status() -> AccessibilityStatus {
-    let bus_ready = check_atspi_bus();
-    let py_ready = has_python_atspi();
-    let granted = bus_ready && py_ready;
-
-    let detail = if granted {
-        "Linux AT-SPI2 accessibility monitor is active.".to_string()
-    } else if !bus_ready {
-        "Enable Desktop Accessibility (AT-SPI2) in your desktop environment settings.".to_string()
+pub fn accessibility_problem() -> Option<&'static str> {
+    if !check_atspi_bus() {
+        Some(tr(
+            "Включите специальные возможности (AT-SPI2) в настройках рабочего стола.",
+            "Enable Desktop Accessibility (AT-SPI2) in your desktop environment settings.",
+        ))
+    } else if !has_python_atspi() {
+        Some(tr(
+            "Установите python3-gi и gir1.2-atspi-2.0, чтобы кнопка появлялась у полей ввода.",
+            "Install python3-gi and gir1.2-atspi-2.0 to enable focused input detection on Linux.",
+        ))
     } else {
-        "Install python3-gi and gir1.2-atspi-2.0 to enable focused input detection on Linux."
-            .to_string()
-    };
-
-    AccessibilityStatus {
-        granted,
-        can_request: false,
-        platform: "linux".to_string(),
-        detail,
+        None
     }
 }
 
@@ -187,6 +186,11 @@ pub fn open_accessibility_settings() -> Result<(), String> {
 }
 
 pub fn configure_non_activating_window(_window: &WebviewWindow) {}
+
+pub fn set_window_frame(window: &WebviewWindow, frame: ScreenRect) {
+    let _ = window.set_size(tauri::LogicalSize::new(frame.width, frame.height));
+    let _ = window.set_position(tauri::LogicalPosition::new(frame.x, frame.y));
+}
 
 pub struct FocusPoller {
     latest: Arc<Mutex<Option<FocusSample>>>,
@@ -258,7 +262,7 @@ impl FocusPoller {
                                     width: p.width,
                                     height: p.height,
                                 },
-                                caret: p.caret,
+                                cursor: p.caret.map(|c| (c.x as i64, c.y as i64)),
                                 app_name: p.app_name,
                                 pid: p.pid,
                                 is_editable: p.is_editable,

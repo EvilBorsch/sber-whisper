@@ -142,6 +142,19 @@ describe("popup state machine", () => {
     expect(states[2].recordingStartedAt).toBeNull();
   });
 
+  test("known failure is explained in plain words instead of the raw exception", () => {
+    const states = replay([
+      { event: "dictation_starting", session_id: 1 },
+      {
+        event: "error",
+        session_id: 1,
+        code: "microphone",
+        message: "Microphone error: Error opening InputStream: Internal PortAudio error [PaErrorCode -9986]",
+      },
+    ]);
+    expect(states[1].message).toBe("The microphone is unavailable. Check its access and selection in Settings.");
+  });
+
   test("error shows message and clears loading flag so next dictation is not stuck", () => {
     const states = replay([
       { event: "dictation_starting", session_id: 1 },
