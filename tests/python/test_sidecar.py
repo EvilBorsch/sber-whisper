@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -218,6 +219,14 @@ class SidecarTests(unittest.TestCase):
         self.assertEqual(self.load_model_calls[0]["model"], "gigaam-v4-e2e-rnnt")
         self.assertEqual(self.load_model_calls[0]["quantization"], "int8")
         self.assertNotIn("error", self.event_names())
+
+    def test_first_launch_reports_model_download_instead_of_loading(self) -> None:
+        with tempfile.TemporaryDirectory() as empty_cache, patch("huggingface_hub.constants.HF_HUB_CACHE", empty_cache):
+            asr_service.handle_command({"command": "init"})
+            loading = self.wait_for_event("model_loading")
+            self.wait_for_event("model_loaded")
+
+        self.assertEqual(loading["stage"], "downloading")
 
     def test_set_config_updates_runtime_and_reloads_model_on_variant_or_quant_change(self) -> None:
         asr_service.handle_command({"command": "init"})

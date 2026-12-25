@@ -42,6 +42,7 @@ else:
 
 try:
     import onnx_asr
+    from onnx_asr.model_specs import create_asr_resolver
 except Exception as exc:  # pragma: no cover — ошибка сообщается во время выполнения
     onnx_asr = None
     ONNX_ASR_IMPORT_ERROR = exc
@@ -190,6 +191,17 @@ def _model_matches_config() -> bool:
     )
 
 
+def _loading_stage(variant: str, quantization: str) -> str:
+    """Первый запуск скачивает сотни мегабайт, и пользователь должен видеть именно скачивание."""
+    if onnx_asr is None:
+        return "loading"
+    try:
+        create_asr_resolver(variant, offline=True).resolve_model(quantization=_onnx_quantization_arg(quantization))
+    except FileNotFoundError:
+        return "downloading"
+    return "loading"
+
+
 def load_model_if_needed(already_flagged: bool = False) -> None:
     with STATE.model_load_lock:
         try:
@@ -204,7 +216,7 @@ def load_model_if_needed(already_flagged: bool = False) -> None:
                     STATE.model_loading = True
 
                 if should_emit_loading:
-                    emit("model_loading", model=variant, stage="loading")
+                    emit("model_loading", model=variant, stage=_loading_stage(variant, quantization))
                     already_flagged = True
 
                 if onnx_asr is None:
@@ -274,11 +286,11 @@ def preload_model_in_background() -> None:
             return
         STATE.model_loading = True
         variant = STATE.config.model_variant
-
-    emit("model_loading", model=variant, stage="loading")
+        quantization = STATE.config.quantization
 
     def worker() -> None:
         try:
+            emit("model_loading", model=variant, stage=_loading_stage(variant, quantization))
             load_model_if_needed(already_flagged=True)
         except Exception as exc:
             LOGGER.exception("background model load failed")
