@@ -66,7 +66,7 @@ No GitHub Actions: each OS builds and uploads its own files.
 
 The first run creates a release with the version as its tag, the next ones add files to it. Installed apps read `latest-<os>-<arch>.json` from the latest release every six hours. An OS without a build in the latest release simply sees no update. On Linux only the AppImage updates itself.
 
-**Back up `~/.tauri`.** `sber-whisper.key` signs updates: installed apps reject anything signed with another key, so losing it means everyone has to reinstall by hand. To publish from another computer, copy `sber-whisper.key` there. The macOS certificate lives in the same folder; losing it only means granting the permissions once more.
+**Back up `~/.tauri`.** `sber-whisper.key` signs updates: installed apps reject anything signed with another key, so losing it means everyone has to reinstall by hand. To publish from another computer, copy `sber-whisper.key` and `sber-whisper.key.password` there. The macOS certificate lives in the same folder; losing it only means granting the permissions once more.
 
 ## Settings & Logs
 Settings are stored in the OS app config directory as `app_settings.json` (backward-compatible with earlier versions).

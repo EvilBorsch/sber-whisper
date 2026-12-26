@@ -76,8 +76,11 @@ function stage(source, suffix) {
 }
 
 const keyPath = join(homedir(), ".tauri/sber-whisper.key");
-if (!existsSync(keyPath)) {
-  fail(`Нет ключа обновлений ${keyPath}. Скопируйте его с компьютера, где он создан: новый ключ приложения не примут.`);
+const keyPasswordPath = `${keyPath}.password`;
+for (const path of [keyPath, keyPasswordPath]) {
+  if (!existsSync(path)) {
+    fail(`Нет файла ${path}. Скопируйте его с компьютера, где он создан: обновление с новым ключом приложения не примут.`);
+  }
 }
 if (read("gh", ["auth", "status"]) === null) {
   fail("Войдите в GitHub: gh auth login");
@@ -98,7 +101,11 @@ if (isPublished && read("git", ["rev-parse", `${version}^{commit}`]) !== commit)
 
 for (const [command, args] of platform.build) {
   run(command, args, {
-    env: { ...process.env, TAURI_SIGNING_PRIVATE_KEY: keyPath, TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "" },
+    env: {
+      ...process.env,
+      TAURI_SIGNING_PRIVATE_KEY: keyPath,
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: readFileSync(keyPasswordPath, "utf8").trim(),
+    },
   });
 }
 

@@ -94,7 +94,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEFEOUVDMkVBN0M3RkYyQzMKUldURDhuOTg2c0tlclZRcFE1dmNEY3hYT0J4NUJKSk1tNlZoaUNpdmtQZkhhQ2NDZEVZSTBIN2oK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IENGOUQ1RkU2RjhGRDEwQjgKUldTNEVQMzQ1bCtkejFaVFE2NFZFb25mU3B0WUlZYnlEN0dwWHJXZTY4N21KaWtWRkpDbDZSYmgK",
       "endpoints": [
         "https://github.com/EvilBorsch/sber-whisper/releases/latest/download/latest-{{target}}-{{arch}}.json"
       ],
