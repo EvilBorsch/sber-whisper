@@ -6,6 +6,7 @@ export interface ButtonState {
   visible: boolean;
   view: ButtonView;
   recordingStartedAt: number | null;
+  growsLeft: boolean;
 }
 
 export type ButtonAction =
@@ -17,6 +18,7 @@ export const initialButtonState: ButtonState = {
   visible: false,
   view: "idle",
   recordingStartedAt: null,
+  growsLeft: false,
 };
 
 // Кнопка показывает только диктовку, начатую ею самой: режим записи присылает бэкенд вместе с размером окна,
@@ -27,19 +29,19 @@ export function reduceButton(state: ButtonState, action: ButtonAction, now = Dat
   }
 
   if (action.type === "window") {
-    const { visible, mode } = action.payload;
+    const { visible, mode, grows_left: growsLeft } = action.payload;
     if (!visible) {
       return initialButtonState;
     }
     if (mode === "recording") {
       const recordingStartedAt = state.view === "recording" ? state.recordingStartedAt : now;
-      return { visible, view: "recording", recordingStartedAt };
+      return { visible, view: "recording", recordingStartedAt, growsLeft };
     }
     if (mode === "transcribing") {
-      return { visible, view: "transcribing", recordingStartedAt: null };
+      return { visible, view: "transcribing", recordingStartedAt: null, growsLeft };
     }
     const dictationEnded = state.view === "recording" || state.view === "transcribing";
-    return { visible, view: dictationEnded ? "finishing" : state.view, recordingStartedAt: null };
+    return { visible, view: dictationEnded ? "finishing" : state.view, recordingStartedAt: null, growsLeft };
   }
 
   if (state.view !== "finishing") {

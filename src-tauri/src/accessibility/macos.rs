@@ -503,8 +503,9 @@ fn caret_rect(focused: AXUIElementRef, field: CGRect) -> Option<CGRect> {
         .and_then(|caret| copy_param_attr(focused, "AXBoundsForRange", &caret))
         .and_then(|bounds| ax_value::<CGRect>(&bounds, K_AX_VALUE_TYPE_CGRECT))
         .map(|mut bounds| {
-            // Обычные поля macOS отдают курсор строкой выше настоящего места. Веб-движки (у них есть маркеры) не ошибаются.
-            if markers.is_none() {
+            // Обычные поля macOS отдают курсор строкой выше настоящего места. Не ошибаются веб-движки (у них есть
+            // маркеры) и Qt (у него курсор шириной 1).
+            if markers.is_none() && bounds.size.width == 0.0 {
                 bounds.origin.y += bounds.size.height;
             }
             bounds

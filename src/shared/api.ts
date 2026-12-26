@@ -53,6 +53,7 @@ export type TriggerMode = "idle" | "recording" | "transcribing";
 export interface TriggerStateEvent {
   visible: boolean;
   mode: TriggerMode;
+  grows_left: boolean;
 }
 
 export type UpdatePhase =

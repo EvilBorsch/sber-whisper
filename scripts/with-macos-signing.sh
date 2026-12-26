@@ -48,17 +48,19 @@ CNF
   echo "Created signing certificate in ${KEYCHAIN}. Back up ${KEYS_DIR}."
 )
 
-if [[ ! -f "${KEYCHAIN}" ]]; then
-  create_certificate
-fi
-security unlock-keychain -p "$(cat "${PASSWORD_FILE}")" "${KEYCHAIN}"
-
 # codesign ищет сертификат только в списке поиска связок, поэтому добавляем свою на время сборки.
+# Список запоминаем до создания связки: оно тоже его меняет.
 SEARCH_LIST=()
 while IFS= read -r keychain; do
   [[ "${keychain}" == "${KEYCHAIN}" ]] || SEARCH_LIST+=("${keychain}")
 done < <(security list-keychains -d user | sed -E 's/^ *"(.*)"$/\1/')
 trap 'security list-keychains -d user -s "${SEARCH_LIST[@]}"' EXIT
+
+if [[ ! -f "${KEYCHAIN}" ]]; then
+  create_certificate
+fi
+security unlock-keychain -p "$(cat "${PASSWORD_FILE}")" "${KEYCHAIN}"
+
 security list-keychains -d user -s "${SEARCH_LIST[@]}" "${KEYCHAIN}"
 
 APPLE_SIGNING_IDENTITY="${IDENTITY}" "$@"

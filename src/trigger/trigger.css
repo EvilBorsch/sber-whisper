@@ -11,7 +11,7 @@ body,
   user-select: none;
 }
 
-/* Окно стоит за текстовым курсором и растёт вправо, поэтому всё содержимое прижато влево.
+/* Содержимое прижато к той стороне, от которой окно растёт: обычно к левой, у .grows-left к правой.
    Ширины капсулы заданы и в overlay.rs: окно шире её на 8px, по 4px под тень с каждой стороны. */
 #root {
   display: flex;
@@ -76,6 +76,19 @@ body,
   padding: 0 10px 0 4px;
   justify-content: space-between;
   animation: mic-grow 180ms var(--ease-out-expo);
+}
+
+.mic.grows-left {
+  margin-left: auto;
+}
+
+.mic.is-recording.grows-left {
+  flex-direction: row-reverse;
+  padding: 0 4px 0 10px;
+}
+
+.mic.is-recording.grows-left .elapsed {
+  text-align: left;
 }
 
 .mic.is-transcribing {

@@ -21,12 +21,15 @@ enum ButtonMode {
 struct ButtonView {
     frame: ScreenRect,
     mode: ButtonMode,
+    // Капсула выросла влево от круга: её содержимое прижимается к правому краю.
+    grows_left: bool,
 }
 
 #[derive(Serialize, Clone)]
 pub(crate) struct TriggerStatePayload {
     visible: bool,
     mode: ButtonMode,
+    grows_left: bool,
 }
 
 #[derive(Default)]
@@ -87,10 +90,14 @@ fn position_popup(app: &AppHandle) -> Result<(), String> {
 
     let scale = monitor.scale_factor();
     let area = monitor.work_area();
-    let size = popup
-        .outer_size()
-        .map_err(|e| format!("failed to read popup size: {e}"))?
-        .to_logical::<f64>(popup.scale_factor().unwrap_or(scale));
+    // У ещё не показанного окна Linux сообщает нулевой размер, поэтому берём его из настроек окна.
+    let size = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "popup")
+        .ok_or_else(|| "popup window is not configured".to_string())?;
     let x = area.position.x as f64 + (area.size.width as f64 - size.width * scale) / 2.0;
     let y =
         area.position.y as f64 + area.size.height as f64 - (size.height + POPUP_BOTTOM_GAP) * scale;
@@ -177,9 +184,12 @@ pub(crate) fn refresh_button(app: &AppHandle) {
             ButtonMode::Transcribing => TRANSCRIBING_WIDTH,
         };
         let scaled = |value: i32| (value as f64 * scale).round() as i32;
+        let frame = anchor.frame(scaled(width), scaled(BUTTON_SIZE));
+        let idle_frame = anchor.frame(scaled(BUTTON_SIZE), scaled(BUTTON_SIZE));
         ButtonView {
-            frame: anchor.frame(scaled(width), scaled(BUTTON_SIZE)),
+            frame,
             mode,
+            grows_left: frame.x < idle_frame.x,
         }
     });
     if button.shown == next {
@@ -208,6 +218,7 @@ pub(crate) fn trigger_state(app: &AppHandle) -> TriggerStatePayload {
     TriggerStatePayload {
         visible: view.is_some(),
         mode: view.map_or(ButtonMode::Idle, |v| v.mode),
+        grows_left: view.is_some_and(|v| v.grows_left),
     }
 }
 

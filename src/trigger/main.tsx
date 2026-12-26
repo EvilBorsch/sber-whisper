@@ -23,7 +23,7 @@ const SILENT_BANDS = [0, 0, 0, 0, 0];
 
 function demoState(): ButtonState {
   const view = (readUrlParam("demo") ?? "idle") as ButtonView;
-  return { visible: true, view, recordingStartedAt: Date.now() - 6000 };
+  return { visible: true, view, recordingStartedAt: Date.now() - 6000, growsLeft: readUrlParam("side") === "left" };
 }
 
 function Elapsed({ since }: { since: number }) {
@@ -175,7 +175,7 @@ function MicButton() {
   return (
     <button
       type="button"
-      className={`mic is-${view} ${visible ? "is-visible" : ""}`}
+      className={`mic is-${view} ${visible ? "is-visible" : ""} ${state.growsLeft ? "grows-left" : ""}`}
       aria-label={label}
       title={label}
       onClick={onClick}

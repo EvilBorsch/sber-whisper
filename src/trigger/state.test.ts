@@ -2,8 +2,8 @@ import { describe, expect, test } from "vitest";
 import { initialButtonState, reduceButton, type ButtonAction, type ButtonState } from "./state";
 import type { AsrEvent, TriggerMode } from "../shared/api";
 
-const shown = (mode: TriggerMode): ButtonAction => ({ type: "window", payload: { visible: true, mode } });
-const hidden: ButtonAction = { type: "window", payload: { visible: false, mode: "idle" } };
+const shown = (mode: TriggerMode): ButtonAction => ({ type: "window", payload: { visible: true, mode, grows_left: false } });
+const hidden: ButtonAction = { type: "window", payload: { visible: false, mode: "idle", grows_left: false } };
 const asr = (event: AsrEvent): ButtonAction => ({ type: "asr", event });
 
 function views(actions: ButtonAction[], from: ButtonState = initialButtonState): string[] {
