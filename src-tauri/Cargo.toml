@@ -28,6 +28,11 @@ arboard = "3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 enigo = "0.6"
 
+[profile.release]
+# По умолчанию Cargo вырезает отладочные символы, и macOS 27 отказывается загружать часть таких библиотек:
+# сборка падает с «can't find crate for futures_macro».
+strip = "none"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
