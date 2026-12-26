@@ -5,8 +5,13 @@
 
 ## Surfaces
 1. **Dictation Pill (`index.html` / `src/popup/`)**: Non-focusable floating Liquid Glass capsule anchored at bottom center (`min-height: 44px`, pill radius `999px`). Symmetrical 24-bar Gaussian harmonic waveform (`Waveform.tsx`) rendered via GPU-composited `transform: scaleY()`, tabular-nums live timer, restrained perimeter shimmer during transcription, stroke-drawn checkmark confirmation (`Inserted`), and hover-revealed circular glass actions.
-2. **Input Mic Trigger (`trigger.html` / `src/trigger/`)**: `34×34` circular frosted Apple glass button centered inside a `44×44` transparent non-activating window anchored beside the focused text input. Stationary hit target (`.trigger-hit`) with animated inner `.trigger-disc` (`opacity: 0.72` at rest -> `1.0`, `scale(1.06)` and accent hairline on hover; `scale(0.93)` on press).
-3. **Settings Window (`settings.html` / `src/settings/`)**: `540×640` macOS System Settings layout with draggable top bar, 3-tab sliding segmented navigation (`General`, `Voice & Model`, `Input Trigger`), grouped inset lists separated by `1px` hairline borders, live keycap `HotkeyRecorder`, iOS/macOS toggle switches, numeric steppers, live GigaAM-v4 status bar, and Accessibility permission indicator.
+2. **Mic Button (`trigger.html` / `src/trigger/`)**: `24×24` disc inside a `32×32` transparent non-activating window at the right edge of the focused field: vertically centered in single-line fields, at the bottom in multi-line ones, outside fields narrower than `120px`. Hidden while the user types, back after a 1 s pause. During a dictation it started, it grows to the left into a `116×24` capsule (five level bars, timer, stop), then `52×24` dots, then a checkmark for 0.9 s. The background is opaque because the app underneath can be light or dark. Window sizes live in `src-tauri/src/overlay.rs` and must match `trigger.css`.
+3. **Settings Window (`settings.html` / `src/settings/`)**: `540×560` macOS System Settings layout with a draggable top bar and three tabs (General, Recognition, Button). Changes apply immediately, there is no Save button; a rejected change rolls back and shows the reason at the top. Without macOS permissions the window shows only the permission screen.
+
+The pill is for dictation started from the keyboard or the menu, for model downloads and for errors. Dictation started from the button does not open it.
+
+## Language
+Texts are written in place as `tr("по-русски", "in English")`, in both TypeScript and Rust. The system language decides. Errors tell the user what to do; technical details go to `app.log`.
 
 ## Tokens (`src/shared/tokens.css`)
 - **Typography**: `-apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif`; `.tabular-nums` for timers, latencies, and steppers.

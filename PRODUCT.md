@@ -12,7 +12,7 @@ Russian- and English-speaking desktop users (developers, writers, everyday knowl
 
 ## Product Purpose
 
-Sber Whisper converts spoken Russian and English into clean, punctuated text locally on the user's machine and inserts it directly at the active cursor — triggered either via a global hotkey or a subtle translucent microphone button that appears beside any focused text input. Success means near-instant transcription, zero lost words, zero stolen focus, and an interface that feels as calm and native as an Apple OS system overlay.
+Sber Whisper converts spoken Russian and English into clean, punctuated text locally on the user's machine and inserts it directly at the active cursor — triggered either via a global hotkey or a small microphone button at the edge of the focused text input. Success means near-instant transcription, zero lost words, zero stolen focus, and an interface that feels as calm and native as an Apple OS system overlay.
 
 ## Positioning
 
@@ -20,7 +20,7 @@ Sber Whisper converts spoken Russian and English into clean, punctuated text loc
 
 ## Operating Context
 
-Lives silently in the system tray / menu bar while the user works in browsers, IDEs, messengers, terminals, and documents under both light and dark desktop themes. Three surfaces: a compact non-focusable bottom dictation pill, a tiny translucent floating microphone trigger anchored beside the active text input, and a native-feeling Settings window opened on demand.
+Lives silently in the system tray / menu bar while the user works in browsers, IDEs, messengers, terminals, and documents under both light and dark desktop themes. Three surfaces: a compact non-focusable bottom dictation pill, a small microphone button docked at the edge of the active text input, and a native-feeling Settings window opened on demand.
 
 ## Capabilities and Constraints
 
