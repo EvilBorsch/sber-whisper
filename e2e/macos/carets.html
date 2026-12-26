@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="ru">
+  <meta charset="utf-8" />
+  <title>загрузка</title>
+  <style>
+    body { margin: 20px; font: 15px/22px sans-serif; }
+    input, textarea, div.editor { display: block; box-sizing: border-box; width: 600px; margin: 0 0 14px; padding: 8px; border: 1px solid #888; font: inherit; }
+    textarea, div.editor { height: 100px; }
+    p { margin: 0; }
+  </style>
+  <body>
+    <input id="search" placeholder="Поиск" />
+    <textarea id="message"></textarea>
+    <div id="chat" class="editor" contenteditable></div>
+    <script>
+      // Страница по очереди ставит курсор в разные места и пишет в заголовок, где он на самом деле:
+      // «название @ x,середина строки». Драйвер сравнивает с этим положение кнопки.
+      const place = (field, value, start, end = start) => () => {
+        field.value = value;
+        field.focus();
+        field.setSelectionRange(start, end);
+      };
+      const paragraph = (html, index, offset, from = offset) => () => {
+        chat.innerHTML = html;
+        chat.focus();
+        const node = chat.children[index].firstChild;
+        const inText = node.nodeType === Node.TEXT_NODE;
+        getSelection().setBaseAndExtent(inText ? node : chat.children[index], from, inText ? node : chat.children[index], offset);
+      };
+      const steps = [
+        ["пустая строка поиска", place(search, "", 0)],
+        ["конец строки поиска", place(search, "погода на завтра", 16)],
+        ["середина строки поиска", place(search, "погода на завтра", 6)],
+        ["выделенное слово", place(search, "погода на завтра", 0, 6)],
+        ["пустая строка письма", place(message, "Привет!\nКак дела?\n\nПока", 18)],
+        ["конец письма", place(message, "Привет!\nКак дела?\n\nПока", 23)],
+        ["пустой чат", paragraph("<p><br></p>", 0, 0)],
+        ["конец сообщения в чате", paragraph("<p>Привет!</p><p>Как дела?</p>", 1, 9)],
+        ["выделение в чате", paragraph("<p>Привет!</p><p>Как дела?</p>", 1, 3, 0)],
+        ["новая строка в чате", paragraph("<p>Привет!</p><p><br></p>", 1, 0)],
+      ];
+
+      function caretInPage() {
+        const field = document.activeElement;
+        if (field.isContentEditable) {
+          const range = getSelection().getRangeAt(0).cloneRange();
+          range.collapse(false);
+          return range.getClientRects()[0] ?? getSelection().focusNode.getBoundingClientRect();
+        }
+        // Поля ввода места курсора не сообщают, поэтому повторяем их текст в невидимой копии.
+        const copy = document.createElement("div");
+        const box = field.getBoundingClientRect();
+        copy.style.cssText = `position:absolute;visibility:hidden;white-space:pre-wrap;box-sizing:border-box;padding:8px;
+          border:1px solid;font:inherit;left:${box.left}px;top:${box.top}px;width:${box.width}px`;
+        copy.textContent = field.value.slice(0, field.selectionEnd);
+        const mark = document.createElement("span");
+        mark.textContent = "\u200b";
+        copy.append(mark);
+        document.body.append(copy);
+        const rect = mark.getBoundingClientRect();
+        copy.remove();
+        return rect;
+      }
+
+      let step = 0;
+      function next() {
+        if (step === steps.length) {
+          document.title = "готово";
+          return;
+        }
+        const [name, setCaret] = steps[step++];
+        setCaret();
+        const caret = caretInPage();
+        const x = screenX + caret.left;
+        const middle = screenY + outerHeight - innerHeight + caret.top + caret.height / 2;
+        document.title = `${name} @ ${Math.round(x)},${Math.round(middle)}`;
+      }
+      // Первые секунды Chrome ещё готовит данные для Accessibility.
+      search.focus();
+      setTimeout(() => setInterval(next, 1500), 5000);
+    </script>
+  </body>
+</html>

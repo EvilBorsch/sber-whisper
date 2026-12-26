@@ -10,7 +10,7 @@
     "tauri": "tauri",
     "test": "vitest run",
     "e2e:build": "tauri build --debug --bundles app --config e2e/macos/tauri.dev.conf.json",
-    "e2e": "bash e2e/macos/run.sh chrome textedit vscode",
+    "e2e": "bash e2e/macos/run.sh chrome carets textedit vscode",
     "release:publish": "node scripts/publish.mjs",
     "run-local-win": "cmd /c scripts\\windows-run-local-debug.cmd"
   },

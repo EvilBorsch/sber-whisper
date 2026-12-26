@@ -44,13 +44,13 @@ function ButtonContent({ state, bands }: { state: ButtonState; bands: number[] }
     case "recording":
       return (
         <>
+          <span className="stop" />
           <span className="bars">
             {bands.map((band, index) => (
               <i key={index} style={{ transform: `scaleY(${0.2 + 0.8 * Math.min(1, band)})` }} />
             ))}
           </span>
           <Elapsed since={state.recordingStartedAt ?? Date.now()} />
-          <span className="stop" />
         </>
       );
     case "transcribing":

@@ -259,8 +259,8 @@ function TriggerTab({
         <Row
           label={showLabel}
           hint={tr(
-            "Стоит у правого края поля и прячется, пока вы печатаете",
-            "Sits at the right edge of the field and hides while you type",
+            "Стоит рядом с текстовым курсором и прячется, пока вы печатаете",
+            "Sits next to the text cursor and hides while you type",
           )}
         >
           <Switch

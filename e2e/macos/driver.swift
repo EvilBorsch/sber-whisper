@@ -1,6 +1,6 @@
 // Проверяет диктовку так, как её видит пользователь: ищет окна приложения на экране, нажимает настоящие клавиши
 // и кнопку мыши, а результат читает из поля чужого приложения через Accessibility.
-//   driver <pid Sber Whisper> <pid приложения с полем> <chrome|textedit|vscode> <сочетание: f19|cmd+g> [файл] [речь для динамиков]
+//   driver <pid Sber Whisper> <pid приложения с полем> <chrome|textedit|vscode|carets> <сочетание: cmd+g|ctrl+alt+cmd+g> [файл] [речь для динамиков]
 import AppKit
 import ApplicationServices
 
@@ -63,6 +63,36 @@ func fieldFrame() -> CGRect? {
     return frame
 }
 
+// Место курсора, взятое не так, как его ищет приложение: правый край последнего набранного символа.
+// VS Code символов не отдаёт, у него известна только строка.
+func caretFrame() -> CGRect? {
+    guard let field = focusedField() else { return nil }
+    var bounds: CFTypeRef?
+    var frame = CGRect.zero
+    if target == "vscode" {
+        guard let marker = attribute(field, "AXSelectedTextMarkerRange") else { return nil }
+        AXUIElementCopyParameterizedAttributeValue(field, "AXBoundsForTextMarkerRange" as CFString, marker, &bounds)
+    } else {
+        var last = CFRange(location: text().utf16.count - 1, length: 1)
+        AXUIElementCopyParameterizedAttributeValue(
+            field, kAXBoundsForRangeParameterizedAttribute as CFString, AXValueCreate(.cfRange, &last)!, &bounds)
+    }
+    guard let bounds, AXValueGetValue(bounds as! AXValue, .cgRect, &frame), frame.height > 0 else { return nil }
+    return frame
+}
+
+func checkButtonNearCaret() {
+    guard let button = window(idle), let caret = caretFrame() else {
+        check("кнопка у курсора", false, "нет кнопки или курсора")
+        return
+    }
+    // У окна кнопки прозрачные поля по 4 px, поэтому до видимого круга на 4 px больше.
+    let gap = target == "vscode" ? caret.minX - button.maxX : button.minX - caret.maxX
+    check(
+        "кнопка у курсора на той же строке", gap >= -1 && gap <= 8 && abs(button.midY - caret.midY) <= 3,
+        "по горизонтали \(Int(gap)) px, по вертикали \(Int(button.midY - caret.midY)) px")
+}
+
 func windowTitle() -> String {
     attribute(targetApp, kAXFocusedWindowAttribute)
         .flatMap { attribute($0 as! AXUIElement, kAXTitleAttribute) as? String } ?? ""
@@ -92,7 +122,7 @@ func press(_ key: CGKeyCode, _ flags: CGEventFlags = []) {
 }
 
 func pressHotkey() {
-    if hotkey == "f19" { press(80) } else { press(5, .maskCommand) }
+    press(5, hotkey == "cmd+g" ? .maskCommand : [.maskCommand, .maskControl, .maskAlternate])
 }
 
 func click(_ point: CGPoint) {
@@ -138,13 +168,40 @@ guard AXIsProcessTrusted() else {
 NSRunningApplication(processIdentifier: targetPid)?.activate()
 wait(5, until: targetIsActive)
 
-// 1. Кнопка сама появляется у края поля.
+// Отдельный сценарий: carets.html сама переставляет курсор и пишет в заголовок окна, где он на самом деле.
+if target == "carets" {
+    var checked = Set<String>()
+    let deadline = Date().addingTimeInterval(40)
+    while windowTitle() != "готово" && Date() < deadline {
+        let title = windowTitle()
+        let parts = title.components(separatedBy: " @ ")
+        guard parts.count == 2, checked.insert(title).inserted else {
+            usleep(50_000)
+            continue
+        }
+        // Кнопка должна догнать курсор за секунду.
+        usleep(1_000_000)
+        let caret = parts[1].split(separator: ",").map { CGFloat(Double($0)!) }
+        let button = window(idle)
+        let dx = (button?.minX ?? .infinity) - caret[0], dy = (button?.midY ?? .infinity) - caret[1]
+        check(parts[0], dx >= 0 && dx <= 8 && abs(dy) <= 4, button == nil ? "кнопки нет" : "по горизонтали \(Int(dx)) px, по вертикали \(Int(dy)) px")
+    }
+    check("проверены все места", checked.count == 10, "\(checked.count) из 10")
+    print(failures == 0 ? "PASSED [carets]" : "FAILED [carets]: \(failures)")
+    exit(failures == 0 ? 0 : 1)
+}
+
+// 1. Кнопка сама появляется там, где начнётся текст.
 let appeared = wait(12) { window(idle) != nil }
 check("кнопка появилась у поля", appeared)
 guard appeared, let button = window(idle) else { exit(1) }
-if target != "vscode", let field = fieldFrame() {
-    let gap = field.maxX - button.maxX
-    check("кнопка внутри поля у правого края", field.contains(button) && gap >= 0 && gap <= 40, "до края \(Int(gap)) px")
+if target == "vscode" {
+    checkButtonNearCaret()
+} else if let field = fieldFrame() {
+    let offset = CGPoint(x: button.minX - field.minX, y: button.midY - field.minY)
+    check(
+        "в пустом поле кнопка у начала текста", (0...20).contains(offset.x) && (0...30).contains(offset.y),
+        "от угла поля \(Int(offset.x)), \(Int(offset.y)) px")
 }
 
 // 2. Первый же клик начинает запись и не отнимает фокус.
@@ -154,7 +211,8 @@ check("первый клик начал запись", wait(2) { window(recordin
 check("фокус остался в поле", targetIsActive() && fieldFrame() == fieldBefore)
 check("плашка снизу не мешает", window(popup) == nil)
 if let active = window(recording) {
-    check("кнопка стоит на месте и выросла влево", abs(active.maxX - button.maxX) <= 1 && active.midY == button.midY)
+    let edge = target == "vscode" ? active.maxX - button.maxX : active.minX - button.minX
+    check("кнопка выросла от текста, не закрыв его", abs(edge) <= 1 && active.midY == button.midY)
 }
 speak()
 
@@ -166,8 +224,12 @@ check("текст вставлен кликом", inserted, text())
 // 4. Пока печатают, кнопки нет.
 sleep(2)
 check("после вставки кнопка вернулась", wait(3) { window(idle) != nil })
+checkButtonNearCaret()
+let typedAt = Date()
 press(49)
-check("на время печати кнопка исчезла", wait(0.6) { window(idle) == nil })
+check(
+    "на время печати кнопка исчезла", wait(0.6) { window(idle) == nil },
+    "за \(Int(Date().timeIntervalSince(typedAt) * 1000)) мс")
 check("после паузы в печати вернулась", wait(3) { window(idle) != nil })
 
 // 5. Esc отменяет диктовку с клавиатуры, ничего не вставляя.

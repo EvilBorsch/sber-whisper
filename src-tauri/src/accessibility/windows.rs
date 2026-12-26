@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use sber_whisper_core::{FocusedInput, MonitorBounds, ScreenRect};
+use sber_whisper_core::{Caret, FocusedInput, MonitorBounds, ScreenRect};
 use tauri::WebviewWindow;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
@@ -161,7 +161,8 @@ impl FocusPoller {
         Some(FocusSample {
             input: FocusedInput {
                 rect,
-                cursor: caret.map(|c| (c.x as i64, c.y as i64)),
+                caret: caret.map(Caret::At),
+                key_presses: None,
                 app_name,
                 pid,
                 is_editable,

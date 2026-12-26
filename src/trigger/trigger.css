@@ -11,11 +11,11 @@ body,
   user-select: none;
 }
 
-/* Окно растёт влево от правого края поля, поэтому всё содержимое прижато вправо.
+/* Окно стоит за текстовым курсором и растёт вправо, поэтому всё содержимое прижато влево.
    Ширины капсулы заданы и в overlay.rs: окно шире её на 8px, по 4px под тень с каждой стороны. */
 #root {
   display: flex;
-  justify-content: flex-end;
+  justify-content: flex-start;
   align-items: center;
   padding: 0 4px;
 }
@@ -73,7 +73,7 @@ body,
 .mic.is-recording {
   width: 116px;
   gap: 8px;
-  padding: 0 4px 0 10px;
+  padding: 0 10px 0 4px;
   justify-content: space-between;
   animation: mic-grow 180ms var(--ease-out-expo);
 }

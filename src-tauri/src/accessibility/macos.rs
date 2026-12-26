@@ -9,11 +9,12 @@ use objc2::rc::autoreleasepool;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{msg_send, sel, ClassType, MainThreadMarker};
 use objc2_app_kit::{
-    NSApplication, NSPanel, NSRunningApplication, NSStatusWindowLevel, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSApplication, NSFont, NSFontAttributeName, NSPanel, NSRunningApplication, NSStatusWindowLevel,
+    NSStringDrawing, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
+    NSWindowStyleMask, NSWorkspace,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize};
-use sber_whisper_core::{FocusedInput, MonitorBounds, ScreenRect};
+use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
+use sber_whisper_core::{Caret, FocusedInput, MonitorBounds, ScreenRect};
 use tauri::WebviewWindow;
 
 use super::FocusSample;
@@ -30,22 +31,23 @@ const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_AX_ERROR_SUCCESS: i32 = 0;
 const K_AX_VALUE_TYPE_CGPOINT: i32 = 1;
 const K_AX_VALUE_TYPE_CGSIZE: i32 = 2;
+const K_AX_VALUE_TYPE_CGRECT: i32 = 3;
 const K_AX_VALUE_TYPE_CFRANGE: i32 = 4;
+const COMBINED_SESSION_STATE: i32 = 0;
+const KEY_DOWN_EVENT: u32 = 10;
 
 // Зависшее чужое приложение не должно останавливать слежение за фокусом.
 const AX_TIMEOUT_SEC: f32 = 0.3;
 // VS Code держит фокус в невидимом поле шириной 0, границы редактора есть только у его родителя.
 const MIN_FIELD_WIDTH: f64 = 24.0;
 const MAX_PARENT_STEPS: usize = 6;
+const MONACO_INPUT_CLASS: &str = "native-edit-context";
+const SINGLE_LINE_MAX_HEIGHT: f64 = 60.0;
+const TYPICAL_LINE_HEIGHT: f64 = 24.0;
+const TYPICAL_PADDING: f64 = 8.0;
+const TYPICAL_FONT_SIZE: f64 = 14.0;
 // Chromium строит дерево доступности 1–3 секунды и может выключить его после простоя.
 const WAKE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct CFRange {
-    location: isize,
-    length: isize,
-}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -68,6 +70,13 @@ struct CGRect {
     size: CGSize,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CFRange {
+    location: isize,
+    length: isize,
+}
+
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     static kCFBooleanTrue: CFBooleanRef;
@@ -77,6 +86,9 @@ extern "C" {
     fn CFRelease(cf: CFTypeRef);
     fn CFGetTypeID(cf: CFTypeRef) -> usize;
     fn CFStringGetTypeID() -> usize;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFArrayGetCount(array: CFTypeRef) -> isize;
+    fn CFArrayGetValueAtIndex(array: CFTypeRef, index: isize) -> CFTypeRef;
     fn CFBooleanGetTypeID() -> usize;
     fn CFBooleanGetValue(boolean: CFBooleanRef) -> bool;
     fn CFStringCreateWithBytes(
@@ -115,6 +127,12 @@ extern "C" {
         attribute: CFStringRef,
         value: *mut CFTypeRef,
     ) -> i32;
+    fn AXUIElementCopyParameterizedAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        parameter: CFTypeRef,
+        value: *mut CFTypeRef,
+    ) -> i32;
     fn AXUIElementSetAttributeValue(
         element: AXUIElementRef,
         attribute: CFStringRef,
@@ -127,6 +145,10 @@ extern "C" {
         settable: *mut u8,
     ) -> i32;
     fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> i32;
+    fn AXTextMarkerRangeCopyEndMarker(range: CFTypeRef) -> CFTypeRef;
+    fn AXTextMarkerRangeCreate(allocator: CFTypeRef, start: CFTypeRef, end: CFTypeRef)
+        -> CFTypeRef;
+    fn AXValueCreate(value_type: i32, value_ptr: *const c_void) -> AXValueRef;
     fn AXValueGetValue(value: AXValueRef, value_type: i32, value_ptr: *mut c_void) -> bool;
 }
 
@@ -140,6 +162,7 @@ extern "C" {
     ) -> i32;
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGMainDisplayID() -> u32;
+    fn CGEventSourceCounterForEventType(state_id: i32, event_type: u32) -> u32;
 }
 
 struct CfGuard(CFTypeRef);
@@ -332,6 +355,8 @@ pub fn configure_non_activating_window(window: &WebviewWindow) {
     // и вставка ушла бы мимо поля.
     let _: () = unsafe { msg_send![ns_window, _setPreventsActivation: true] };
     ns_window.setHidesOnDeactivate(false);
+    // Панель по умолчанию гаснет плавно, а кнопка должна исчезать сразу с первой набранной буквой.
+    ns_window.setAnimationBehavior(NSWindowAnimationBehavior::None);
     ns_window.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::Stationary
@@ -371,12 +396,7 @@ fn is_chromium(app: &NSRunningApplication) -> bool {
     })
 }
 
-fn copy_ax_value<T: Default>(
-    element: AXUIElementRef,
-    attr_name: &str,
-    value_type: i32,
-) -> Option<T> {
-    let raw = copy_attr(element, attr_name)?;
+fn ax_value<T: Default>(raw: &CfGuard, value_type: i32) -> Option<T> {
     let mut value = T::default();
     let ok = unsafe {
         AXValueGetValue(
@@ -386,6 +406,45 @@ fn copy_ax_value<T: Default>(
         )
     };
     ok.then_some(value)
+}
+
+fn copy_ax_value<T: Default>(
+    element: AXUIElementRef,
+    attr_name: &str,
+    value_type: i32,
+) -> Option<T> {
+    ax_value(&copy_attr(element, attr_name)?, value_type)
+}
+
+fn copy_param_attr(
+    element: AXUIElementRef,
+    attr_name: &str,
+    parameter: &CfGuard,
+) -> Option<CfGuard> {
+    let key = make_cf_string(attr_name)?;
+    let mut out: CFTypeRef = ptr::null();
+    let err = unsafe {
+        AXUIElementCopyParameterizedAttributeValue(
+            element,
+            key.as_ptr(),
+            parameter.as_ptr(),
+            &mut out,
+        )
+    };
+    if err != K_AX_ERROR_SUCCESS {
+        return None;
+    }
+    CfGuard::new(out)
+}
+
+fn cf_range(location: isize, length: isize) -> Option<CfGuard> {
+    let range = CFRange { location, length };
+    CfGuard::new(unsafe {
+        AXValueCreate(
+            K_AX_VALUE_TYPE_CFRANGE,
+            &range as *const CFRange as *const c_void,
+        )
+    })
 }
 
 fn element_rect(element: AXUIElementRef) -> Option<CGRect> {
@@ -423,6 +482,131 @@ fn visible_field_rect(focused: AXUIElementRef) -> Option<CGRect> {
             height: bottom - top,
         },
     })
+}
+
+// Прямоугольник текстового курсора; при выделении берётся его конец.
+fn caret_rect(focused: AXUIElementRef, field: CGRect) -> Option<CGRect> {
+    let is_on_field = |bounds: &CGRect| {
+        bounds.size.height > 0.0
+            && bounds.origin.x >= field.origin.x - TYPICAL_PADDING
+            && bounds.origin.x <= field.origin.x + field.size.width + TYPICAL_PADDING
+            && bounds.origin.y + bounds.size.height > field.origin.y
+            && bounds.origin.y < field.origin.y + field.size.height
+    };
+    let selection: Option<CFRange> =
+        copy_ax_value(focused, "AXSelectedTextRange", K_AX_VALUE_TYPE_CFRANGE);
+    let markers = copy_attr(focused, "AXSelectedTextMarkerRange");
+    let caret_index = selection.map(|range| range.location + range.length);
+
+    let by_index = caret_index
+        .and_then(|index| cf_range(index, 0))
+        .and_then(|caret| copy_param_attr(focused, "AXBoundsForRange", &caret))
+        .and_then(|bounds| ax_value::<CGRect>(&bounds, K_AX_VALUE_TYPE_CGRECT))
+        .map(|mut bounds| {
+            // Обычные поля macOS отдают курсор строкой выше настоящего места. Веб-движки (у них есть маркеры) не ошибаются.
+            if markers.is_none() {
+                bounds.origin.y += bounds.size.height;
+            }
+            bounds
+        })
+        .filter(is_on_field);
+    if by_index.is_some() {
+        return by_index;
+    }
+
+    // Редактируемые блоки Chromium (чаты, T3 Code) знают курсор только через маркеры.
+    let has_selection = selection.is_some_and(|range| range.length > 0);
+    let caret_markers = if has_selection {
+        markers.and_then(|range| unsafe {
+            let end = CfGuard::new(AXTextMarkerRangeCopyEndMarker(range.as_ptr()))?;
+            CfGuard::new(AXTextMarkerRangeCreate(
+                ptr::null(),
+                end.as_ptr(),
+                end.as_ptr(),
+            ))
+        })
+    } else {
+        markers
+    };
+    let by_marker = caret_markers
+        .and_then(|caret| copy_param_attr(focused, "AXBoundsForTextMarkerRange", &caret))
+        .and_then(|bounds| ax_value::<CGRect>(&bounds, K_AX_VALUE_TYPE_CGRECT))
+        .filter(is_on_field)
+        .map(|mut bounds| {
+            // Пустая строка приходит во всю ширину поля, а пустое поле целиком: курсор в левом верхнем углу.
+            if bounds.size.width > bounds.size.height {
+                bounds.size.width = 0.0;
+                bounds.size.height = bounds.size.height.min(TYPICAL_LINE_HEIGHT);
+            }
+            bounds
+        });
+    if by_marker.is_some() {
+        return by_marker;
+    }
+
+    // Адресная строка Chrome и пустые поля координат не дают: считаем место по ширине текста перед курсором.
+    let caret_index = caret_index?;
+    if element_rect(focused)?.size.width < MIN_FIELD_WIDTH {
+        return None;
+    }
+    let is_single_line = field.size.height <= SINGLE_LINE_MAX_HEIGHT;
+    if !is_single_line && caret_index > 0 {
+        return None;
+    }
+    let text_width = cf_range(0, caret_index)
+        .and_then(|before| copy_param_attr(focused, "AXStringForRange", &before))
+        .and_then(|text| cf_string_to_rust(text.as_ptr()))
+        .map_or(0.0, |text| text_width(&text));
+    let left = field.origin.x + TYPICAL_PADDING + text_width;
+    Some(CGRect {
+        origin: CGPoint {
+            x: left.min(field.origin.x + field.size.width),
+            y: field.origin.y,
+        },
+        size: CGSize {
+            width: 0.0,
+            height: if is_single_line {
+                field.size.height
+            } else {
+                TYPICAL_LINE_HEIGHT + TYPICAL_PADDING
+            },
+        },
+    })
+}
+
+fn text_width(text: &str) -> f64 {
+    autoreleasepool(|_| {
+        let font = NSFont::systemFontOfSize(TYPICAL_FONT_SIZE);
+        let attributes = NSDictionary::from_slices(
+            &[unsafe { NSFontAttributeName }],
+            &[AsRef::<AnyObject>::as_ref(&*font)],
+        );
+        unsafe { NSString::from_str(text).sizeWithAttributes(Some(&attributes)) }.width
+    })
+}
+
+// Редактор VS Code (Monaco) держит фокус в пустом служебном поле в начале строки: столбец курсора он не сообщает.
+fn is_monaco_input(focused: AXUIElementRef) -> bool {
+    let Some(classes) = copy_attr(focused, "AXDOMClassList") else {
+        return false;
+    };
+    let classes = classes.as_ptr();
+    unsafe {
+        CFGetTypeID(classes) == CFArrayGetTypeID()
+            && (0..CFArrayGetCount(classes)).any(|index| {
+                cf_string_to_rust(CFArrayGetValueAtIndex(classes, index)).as_deref()
+                    == Some(MONACO_INPUT_CLASS)
+            })
+    }
+}
+
+fn to_screen_rect(rect: CGRect) -> ScreenRect {
+    ScreenRect {
+        x: rect.origin.x.round() as i32,
+        y: rect.origin.y.round() as i32,
+        width: rect.size.width.round() as i32,
+        height: rect.size.height.round() as i32,
+    }
 }
 
 pub struct FocusPoller {
@@ -463,16 +647,19 @@ impl FocusPoller {
         );
         let is_editable = is_text_role && is_attr_settable(focused, "AXValue");
 
-        let own_origin: CGPoint = copy_ax_value(focused, "AXPosition", K_AX_VALUE_TYPE_CGPOINT)?;
         let rect = visible_field_rect(focused)?;
-        let selection: CFRange =
-            copy_ax_value(focused, "AXSelectedTextRange", K_AX_VALUE_TYPE_CFRANGE)
-                .unwrap_or_default();
-        // Скрытое поле VS Code пустое, но ездит за курсором, поэтому учитываем и его положение.
-        let cursor = (
-            selection.location as i64 + (own_origin.x - rect.origin.x).round() as i64,
-            selection.length as i64 + (own_origin.y - rect.origin.y).round() as i64,
-        );
+        let caret_rect = (is_editable && !is_password)
+            .then(|| caret_rect(focused, rect))
+            .flatten();
+        let caret = caret_rect.map(to_screen_rect).map(|caret| {
+            if is_monaco_input(focused) {
+                Caret::Line(caret)
+            } else {
+                Caret::At(caret)
+            }
+        });
+        let key_presses =
+            unsafe { CGEventSourceCounterForEventType(COMBINED_SESSION_STATE, KEY_DOWN_EVENT) };
 
         let mut pid: i32 = 0;
         unsafe { AXUIElementGetPid(focused, &mut pid) };
@@ -482,22 +669,21 @@ impl FocusPoller {
 
         Some(FocusSample {
             input: FocusedInput {
-                rect: ScreenRect {
-                    x: rect.origin.x.round() as i32,
-                    y: rect.origin.y.round() as i32,
-                    width: rect.size.width.round() as i32,
-                    height: rect.size.height.round() as i32,
-                },
-                cursor: Some(cursor),
+                rect: to_screen_rect(rect),
+                caret,
+                key_presses: Some(key_presses),
                 app_name,
                 pid: pid as u32,
                 is_editable,
                 is_password,
             },
-            monitor: monitor_bounds_at(CGPoint {
-                x: rect.origin.x + rect.size.width / 2.0,
-                y: rect.origin.y + rect.size.height / 2.0,
-            }),
+            monitor: monitor_bounds_at(caret_rect.map_or(
+                CGPoint {
+                    x: rect.origin.x + rect.size.width / 2.0,
+                    y: rect.origin.y + rect.size.height / 2.0,
+                },
+                |caret| caret.origin,
+            )),
             scale: 1.0,
         })
     }

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use sber_whisper_core::{FocusedInput, ScreenRect};
+use sber_whisper_core::{Caret, FocusedInput, ScreenRect};
 use serde::Deserialize;
 use tauri::WebviewWindow;
 
@@ -262,7 +262,8 @@ impl FocusPoller {
                                     width: p.width,
                                     height: p.height,
                                 },
-                                cursor: p.caret.map(|c| (c.x as i64, c.y as i64)),
+                                caret: p.caret.map(Caret::At),
+                                key_presses: None,
                                 app_name: p.app_name,
                                 pid: p.pid,
                                 is_editable: p.is_editable,

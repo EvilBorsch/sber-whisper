@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Живая проверка диктовки в чужих приложениях. Описание и подготовка: e2e/README.md
-#   e2e/macos/run.sh [chrome] [textedit] [vscode]
+#   e2e/macos/run.sh [chrome] [textedit] [vscode] [carets]
 #   E2E_INSTALLED=1 e2e/macos/run.sh ...   проверить установленное приложение через динамики и микрофон
 set -euo pipefail
 
@@ -29,7 +29,7 @@ else
   # Отдельная копия со своими настройками, чтобы не задеть установленное приложение.
   CONFIG_DIR="${HOME}/Library/Application Support/com.pingv.sberwhisper.dev"
   mkdir -p "${CONFIG_DIR}" "${WORK_DIR}/python/dist/sber-whisper-sidecar"
-  echo '{"hotkey": "F19", "auto_launch": false, "auto_update": false}' > "${CONFIG_DIR}/app_settings.json"
+  echo '{"hotkey": "Ctrl+Alt+Cmd+G", "auto_launch": false, "auto_update": false}' > "${CONFIG_DIR}/app_settings.json"
   cat > "${WORK_DIR}/python/dist/sber-whisper-sidecar/sber-whisper-sidecar" <<SIDECAR
 #!/bin/bash
 export E2E_SPEECH_WAV="${WORK_DIR}/speech.wav"
@@ -41,7 +41,7 @@ SIDECAR
   (cd "${WORK_DIR}" && exec "${APP}/Contents/MacOS/sber-whisper" --silent) &
   WHISPER_PID=$!
   PIDS+=("${WHISPER_PID}")
-  HOTKEY="f19"
+  HOTKEY="ctrl+alt+cmd+g"
   SPEECH=""
 fi
 
@@ -57,10 +57,12 @@ for target in "${@:-chrome}"; do
   DOCUMENT="${WORK_DIR}/${target}.txt"
   : > "${DOCUMENT}"
   case "${target}" in
-    chrome)
-      open -n -a "Google Chrome" --args --user-data-dir="${WORK_DIR}/chrome" --no-first-run \
-        --no-default-browser-check --window-size=800,500 "--app=file://${E2E_DIR}/fields.html"
-      TARGET_PID="$(wait_for_pid "MacOS/Google Chrome --user-data-dir=${WORK_DIR}")"
+    chrome | carets)
+      PAGE="fields.html"
+      [[ "${target}" == "carets" ]] && PAGE="carets.html"
+      open -n -a "Google Chrome" --args --user-data-dir="${WORK_DIR}/${target}" --no-first-run \
+        --no-default-browser-check --window-size=800,500 "--app=file://${E2E_DIR}/${PAGE}"
+      TARGET_PID="$(wait_for_pid "MacOS/Google Chrome --user-data-dir=${WORK_DIR}/${target}")"
       ;;
     textedit)
       # Своя копия TextEdit: открытые документы пользователя не трогаем.
