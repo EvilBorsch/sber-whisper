@@ -6,6 +6,7 @@ import {
   cancelCurrent,
   dismissInputTrigger,
   getSettings,
+  getTriggerState,
   isTauriRuntime,
   pressMicButton,
   readUrlParam,
@@ -120,8 +121,13 @@ function MicButton() {
       setHotkey(settings.hotkey);
     });
 
+    const buttonState = subscribeTriggerState((payload) => dispatch({ type: "window", payload }));
+    if (isTauriRuntime()) {
+      // Кнопку могли показать раньше, чем страница загрузилась и подписалась.
+      void buttonState.then(getTriggerState).then((payload) => dispatch({ type: "window", payload }));
+    }
     const subscriptions: Promise<UnlistenFn>[] = [
-      subscribeTriggerState((payload) => dispatch({ type: "window", payload })),
+      buttonState,
       subscribeAsrEvents((event) => {
         if (event.event === "audio_level") {
           setBands(event.bands ?? SILENT_BANDS);

@@ -587,9 +587,16 @@ pub fn send_sidecar_command(app: &AppHandle, command: Value) -> Result<(), Strin
 }
 
 pub fn cleanup_sidecar(app: &AppHandle) {
+    app.state::<SharedState>()
+        .shutdown
+        .store(true, Ordering::SeqCst);
+    stop_sidecar(app);
+}
+
+// Остановленный sidecar запустится снова при следующей диктовке.
+pub fn stop_sidecar(app: &AppHandle) {
     let proc_to_stop = {
         let shared = app.state::<SharedState>();
-        shared.shutdown.store(true, Ordering::SeqCst);
         let taken = match shared.sidecar.lock() {
             Ok(mut guard) => guard.take(),
             Err(_) => None,

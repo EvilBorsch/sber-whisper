@@ -3412,6 +3412,7 @@ dependencies = [
  "block2",
  "chrono",
  "enigo",
+ "gtk",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",

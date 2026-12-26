@@ -40,6 +40,7 @@ pub struct DictationMachine {
     pub started_from_button: bool,
     pub model_ready: bool,
     pub model_loading: bool,
+    model_downloading: bool,
     pub last_error: Option<String>,
     pub last_latency_ms: Option<u64>,
     pub last_device: Option<String>,
@@ -60,6 +61,7 @@ impl DictationMachine {
             started_from_button: false,
             model_ready: false,
             model_loading: false,
+            model_downloading: false,
             last_error: None,
             last_latency_ms: None,
             last_device: None,
@@ -90,10 +92,12 @@ impl DictationMachine {
         self.started_from_button = from_button;
         self.last_error = None;
 
-        let mut effects = if from_button {
-            Vec::new()
-        } else {
+        let mut effects = if !from_button {
             vec![MachineEffect::HideTrigger, MachineEffect::ShowPopup]
+        } else if self.model_loading && self.model_downloading {
+            vec![MachineEffect::ShowPopup]
+        } else {
+            Vec::new()
         };
         effects.extend([
             MachineEffect::EmitAsrEvent(json!({
@@ -210,8 +214,9 @@ impl DictationMachine {
                 }
                 let mut effects = vec![MachineEffect::EmitAsrEvent(event.clone())];
                 // Скачивание модели занимает минуты, в кнопке это не объяснить.
-                let downloading = event.get("stage").and_then(Value::as_str) == Some("downloading");
-                if downloading && self.is_active() {
+                self.model_downloading =
+                    event.get("stage").and_then(Value::as_str) == Some("downloading");
+                if self.model_downloading && self.is_active() {
                     effects.push(MachineEffect::ShowPopup);
                 }
                 effects
@@ -523,8 +528,20 @@ mod tests {
         let downloading = json!({ "event": "model_loading", "model": "gigaam-v4-e2e-rnnt", "stage": "downloading" });
         assert_eq!(
             machine.on_sidecar_event(&downloading),
-            vec![MachineEffect::EmitAsrEvent(downloading)]
+            vec![MachineEffect::EmitAsrEvent(downloading)],
+            "a download nobody waits for stays silent"
         );
+        // О загрузке сообщили раньше, чем начали диктовать: плашка объясняет ожидание и в этом случае.
+        assert!(machine
+            .on_button_press()
+            .contains(&MachineEffect::ShowPopup));
+
+        machine.on_cancel();
+        machine
+            .on_sidecar_event(&json!({ "event": "model_loaded", "model": "gigaam-v4-e2e-rnnt" }));
+        assert!(!machine
+            .on_button_press()
+            .contains(&MachineEffect::ShowPopup));
     }
 
     #[test]

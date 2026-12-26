@@ -15,6 +15,11 @@ function describe({ phase, new_version, message }: UpdateStatus): string {
       return tr("Проверяем обновления…", "Checking for updates…");
     case "up_to_date":
       return tr("Новых версий нет", "No new versions");
+    case "manual":
+      return tr(
+        "Эта установка сама не обновляется. Новые версии: github.com/EvilBorsch/sber-whisper/releases",
+        "This installation does not update itself. New versions: github.com/EvilBorsch/sber-whisper/releases",
+      );
     case "available":
       return tr(`Вышла версия ${new_version}`, `Version ${new_version} is available`);
     case "downloading":

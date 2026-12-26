@@ -138,6 +138,6 @@ if (releaseJson === null) {
 run("gh", ["release", "upload", version, "--repo", repo, "--clobber", ...assets]);
 run("gh", ["release", "upload", version, "--repo", repo, "--clobber", manifest]);
 if (!isPublished) {
-  run("gh", ["release", "edit", version, "--repo", repo, "--draft=false", "--latest"]);
+  run("gh", ["release", "edit", version, "--repo", repo, "--target", commit, "--draft=false", "--latest"]);
 }
 console.log(`\nГотово: https://github.com/${repo}/releases/tag/${version}`);

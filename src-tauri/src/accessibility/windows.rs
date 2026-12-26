@@ -33,7 +33,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::FocusSample;
-use crate::i18n::tr;
 
 pub fn accessibility_problem() -> Option<&'static str> {
     None
@@ -75,17 +74,20 @@ pub fn set_window_frame(window: &WebviewWindow, frame: ScreenRect) {
     let Ok(raw_hwnd) = window.hwnd() else {
         return;
     };
-    let _ = unsafe {
-        SetWindowPos(
-            HWND(raw_hwnd.0),
-            None,
-            frame.x,
-            frame.y,
-            frame.width,
-            frame.height,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        )
-    };
+    // При переходе на экран с другим масштабом Tauri сам меняет размер окна, поэтому свой задаём после перемещения.
+    for step in [SWP_NOSIZE, SWP_NOMOVE] {
+        let _ = unsafe {
+            SetWindowPos(
+                HWND(raw_hwnd.0),
+                None,
+                frame.x,
+                frame.y,
+                frame.width,
+                frame.height,
+                step | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
 }
 
 pub struct FocusPoller {

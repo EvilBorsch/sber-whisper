@@ -11,13 +11,15 @@ KEYS_DIR="${HOME}/.tauri"
 KEYCHAIN="${KEYS_DIR}/sber-whisper-signing.keychain-db"
 PASSWORD_FILE="${KEYS_DIR}/sber-whisper-signing.password"
 
-create_certificate() {
+# Скобки вместо фигурных: функция выполняется в подоболочке, и временные файлы удаляются при любом исходе.
+create_certificate() (
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "${tmp}"' EXIT
   mkdir -p "${KEYS_DIR}"
   chmod 700 "${KEYS_DIR}"
-  (umask 077 && /usr/bin/openssl rand -hex 24 > "${PASSWORD_FILE}")
-  local password tmp
-  password="$(cat "${PASSWORD_FILE}")"
-  tmp="$(mktemp -d)"
+  password="$(/usr/bin/openssl rand -hex 24)"
+  # Готовая связка появляется на своём месте последней: если шаг не удался, следующий запуск начнёт сначала.
+  draft="${tmp}/signing.keychain-db"
 
   cat > "${tmp}/cert.cnf" <<CNF
 [req]
@@ -36,14 +38,15 @@ CNF
   /usr/bin/openssl pkcs12 -export -inkey "${tmp}/key.pem" -in "${tmp}/cert.pem" \
     -name "${IDENTITY}" -out "${tmp}/identity.p12" -passout "pass:${password}"
 
-  security create-keychain -p "${password}" "${KEYCHAIN}"
-  security set-keychain-settings "${KEYCHAIN}"
-  security import "${tmp}/identity.p12" -k "${KEYCHAIN}" -P "${password}" -T /usr/bin/codesign >/dev/null
+  security create-keychain -p "${password}" "${draft}"
+  security set-keychain-settings "${draft}"
+  security import "${tmp}/identity.p12" -k "${draft}" -P "${password}" -T /usr/bin/codesign >/dev/null
   # Без этого codesign всё равно показал бы окно с запросом пароля.
-  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${password}" "${KEYCHAIN}" >/dev/null
-  rm -rf "${tmp}"
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${password}" "${draft}" >/dev/null
+  (umask 077 && echo "${password}" > "${PASSWORD_FILE}")
+  mv "${draft}" "${KEYCHAIN}"
   echo "Created signing certificate in ${KEYCHAIN}. Back up ${KEYS_DIR}."
-}
+)
 
 if [[ ! -f "${KEYCHAIN}" ]]; then
   create_certificate

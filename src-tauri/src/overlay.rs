@@ -24,7 +24,7 @@ struct ButtonView {
 }
 
 #[derive(Serialize, Clone)]
-struct TriggerStatePayload {
+pub(crate) struct TriggerStatePayload {
     visible: bool,
     mode: ButtonMode,
 }
@@ -68,11 +68,21 @@ fn hide_overlay<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
 // Ставит плашку по центру внизу того экрана, на котором сейчас работает пользователь.
 fn position_popup(app: &AppHandle) -> Result<(), String> {
     let popup = window(app, "popup")?;
+    let primary = app.primary_monitor().ok().flatten();
+    // На macOS положение мыши умножено на масштаб главного экрана, а границы экранов заданы в точках.
+    let cursor_scale = match &primary {
+        Some(primary) if cfg!(target_os = "macos") => primary.scale_factor(),
+        _ => 1.0,
+    };
     let monitor = app
         .cursor_position()
         .ok()
-        .and_then(|cursor| app.monitor_from_point(cursor.x, cursor.y).ok().flatten())
-        .or_else(|| app.primary_monitor().ok().flatten())
+        .and_then(|cursor| {
+            app.monitor_from_point(cursor.x / cursor_scale, cursor.y / cursor_scale)
+                .ok()
+                .flatten()
+        })
+        .or(primary)
         .ok_or_else(|| "no monitor found".to_string())?;
 
     let scale = monitor.scale_factor();
@@ -81,12 +91,19 @@ fn position_popup(app: &AppHandle) -> Result<(), String> {
         .outer_size()
         .map_err(|e| format!("failed to read popup size: {e}"))?
         .to_logical::<f64>(popup.scale_factor().unwrap_or(scale));
-    let x = area.position.x as f64 / scale + (area.size.width as f64 / scale - size.width) / 2.0;
+    let x = area.position.x as f64 + (area.size.width as f64 - size.width * scale) / 2.0;
     let y =
-        (area.position.y as f64 + area.size.height as f64) / scale - size.height - POPUP_BOTTOM_GAP;
+        area.position.y as f64 + area.size.height as f64 - (size.height + POPUP_BOTTOM_GAP) * scale;
 
+    // Tauri пересчитал бы координаты по масштабу экрана, где плашка была раньше, поэтому задаём их
+    // в единицах системы: на macOS это точки, на Windows и Linux пиксели.
+    let position: tauri::Position = if cfg!(target_os = "macos") {
+        tauri::LogicalPosition::new(x / scale, y / scale).into()
+    } else {
+        tauri::PhysicalPosition::new(x.round() as i32, y.round() as i32).into()
+    };
     popup
-        .set_position(tauri::LogicalPosition::new(x, y))
+        .set_position(position)
         .map_err(|e| format!("failed to set popup position: {e}"))
 }
 
@@ -104,8 +121,22 @@ pub fn hide_popup_inner(app: &AppHandle) -> Result<(), String> {
     hide_overlay(&window(app, "popup")?).map_err(|e| format!("failed to hide popup: {e}"))
 }
 
+pub(crate) fn is_button_placed(app: &AppHandle) -> bool {
+    let shared = app.state::<SharedState>();
+    let placed = shared.button.lock().is_ok_and(|b| b.placement.is_some());
+    placed
+}
+
 pub(crate) fn place_button(app: &AppHandle, decision: TriggerDecision) {
     let shared = app.state::<SharedState>();
+    // Пока монитор опрашивал поле, кнопку могли нажать: теперь она показывает запись и должна остаться на месте.
+    if shared
+        .machine
+        .lock()
+        .is_ok_and(|m| m.is_active() && m.started_from_button)
+    {
+        return;
+    }
     let mut app_changed = false;
     if let Ok(mut button) = shared.button.lock() {
         button.placement = match decision {
@@ -138,9 +169,7 @@ pub(crate) fn refresh_button(app: &AppHandle) {
         },
         _ => ButtonMode::Idle,
     };
-    let Ok(mut button) = shared.button.lock() else {
-        return;
-    };
+    let mut button = shared.button.lock().unwrap_or_else(|e| e.into_inner());
     let next = button.placement.map(|(anchor, scale)| {
         let width = match mode {
             ButtonMode::Idle => BUTTON_SIZE,
@@ -157,18 +186,34 @@ pub(crate) fn refresh_button(app: &AppHandle) {
         return;
     }
     button.shown = next;
+    drop(button);
 
-    // Замок держим до постановки в очередь: иначе два потока могли бы применить состояния не в том порядке.
+    // Задачи разных потоков могут выполниться не по порядку, поэтому каждая берёт последнее состояние, а не своё.
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        if let Err(e) = apply_button_view(&app_handle, next) {
+        if let Err(e) = apply_button_view(&app_handle) {
             log_line(&app_handle, &format!("mic button update failed: {e}"));
         }
     });
 }
 
-fn apply_button_view(app: &AppHandle, view: Option<ButtonView>) -> Result<(), String> {
+fn shown_view(app: &AppHandle) -> Option<ButtonView> {
+    let shared = app.state::<SharedState>();
+    let button = shared.button.lock().unwrap_or_else(|e| e.into_inner());
+    button.shown
+}
+
+pub(crate) fn trigger_state(app: &AppHandle) -> TriggerStatePayload {
+    let view = shown_view(app);
+    TriggerStatePayload {
+        visible: view.is_some(),
+        mode: view.map_or(ButtonMode::Idle, |v| v.mode),
+    }
+}
+
+fn apply_button_view(app: &AppHandle) -> Result<(), String> {
     let trigger = window(app, "trigger")?;
+    let view = shown_view(app);
     if let Some(view) = view {
         accessibility::set_window_frame(&trigger, view.frame);
         if !trigger.is_visible().unwrap_or(false) {
@@ -177,14 +222,8 @@ fn apply_button_view(app: &AppHandle, view: Option<ButtonView>) -> Result<(), St
     } else {
         hide_overlay(&trigger).map_err(|e| e.to_string())?;
     }
-    app.emit(
-        "trigger_state",
-        TriggerStatePayload {
-            visible: view.is_some(),
-            mode: view.map_or(ButtonMode::Idle, |v| v.mode),
-        },
-    )
-    .map_err(|e| e.to_string())
+    app.emit("trigger_state", trigger_state(app))
+        .map_err(|e| e.to_string())
 }
 
 pub(crate) fn setup(app: &AppHandle) {
@@ -193,7 +232,6 @@ pub(crate) fn setup(app: &AppHandle) {
             continue;
         };
         let _ = hide_overlay(&overlay);
-        let _ = overlay.set_always_on_top(true);
         accessibility::configure_non_activating_window(&overlay);
     }
 }

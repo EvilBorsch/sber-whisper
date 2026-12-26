@@ -26,6 +26,7 @@ use tauri_plugin_autostart::{MacosLauncher, ManagerExt as _};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
 
 use i18n::{is_russian, tr};
+use overlay::TriggerStatePayload;
 pub use overlay::{hide_popup_inner, show_popup};
 use permissions::Permission;
 use sidecar::{
@@ -203,13 +204,13 @@ fn sync_cancel_shortcut(app: &AppHandle) {
     });
 }
 
-fn handle_shortcut(app: &AppHandle, shortcut: &Shortcut) {
+fn handle_shortcut(app: &AppHandle, shortcut: Shortcut) {
     let hotkey = {
         let shared = app.state::<SharedState>();
         let hotkey = shared.settings.lock().map(|s| s.hotkey.clone());
         hotkey.unwrap_or_default()
     };
-    if parse_shortcut(&hotkey).as_ref() == Ok(shortcut) {
+    if parse_shortcut(&hotkey) == Ok(shortcut) {
         handle_hotkey_toggle(app);
     } else {
         advance(app, DictationMachine::on_cancel);
@@ -377,33 +378,42 @@ pub(crate) fn apply_settings(
 
     // Новое сочетание занимаем до того, как отпустить прежнее: при отказе пользователь не останется без клавиши.
     let shortcuts = app.global_shortcut();
-    let hotkey_changed = !shortcuts.is_registered(shortcut);
-    if hotkey_changed {
-        shortcuts.register(shortcut).map_err(|e| {
+    let previous_shortcut = parse_shortcut(&previous.hotkey);
+    let hotkey_changed = previous_shortcut.as_ref() != Ok(&shortcut);
+    if !shortcuts.is_registered(shortcut) {
+        if let Err(e) = shortcuts.register(shortcut) {
             log_line(app, &format!("failed to register shortcut: {e}"));
-            tr(
-                "Это сочетание уже занято другим приложением",
-                "This shortcut is already used by another app",
-            )
-        })?;
+            // Прежнее сочетание могло быть занято ещё при запуске. Остальные настройки это менять не мешает.
+            if hotkey_changed {
+                return Err(tr(
+                    "Это сочетание уже занято другим приложением",
+                    "This shortcut is already used by another app",
+                )
+                .to_string());
+            }
+        }
     }
 
-    let stored = if settings.auto_launch == previous.auto_launch {
-        Ok(())
-    } else {
+    let auto_launch_changed = settings.auto_launch != previous.auto_launch;
+    let stored = if auto_launch_changed {
         apply_autostart(app, settings.auto_launch)
+    } else {
+        Ok(())
     }
     .and_then(|()| save_settings_to_disk(app, &settings));
     if let Err(e) = stored {
         if hotkey_changed {
             let _ = shortcuts.unregister(shortcut);
         }
+        if auto_launch_changed {
+            let _ = apply_autostart(app, previous.auto_launch);
+        }
         return Err(e);
     }
 
     if hotkey_changed {
-        let released = parse_shortcut(&previous.hotkey)
-            .and_then(|old| shortcuts.unregister(old).map_err(|e| e.to_string()));
+        let released =
+            previous_shortcut.and_then(|old| shortcuts.unregister(old).map_err(|e| e.to_string()));
         if let Err(e) = released {
             log_line(app, &format!("previous shortcut was not released: {e}"));
         }
@@ -482,7 +492,17 @@ fn toggle_dictation(app: AppHandle) {
 
 #[tauri::command]
 fn press_mic_button(app: AppHandle) {
-    advance(&app, DictationMachine::on_button_press);
+    // Кнопку могли убрать, пока клик шёл сюда: тогда ход диктовки покажет плашка.
+    if overlay::is_button_placed(&app) {
+        advance(&app, DictationMachine::on_button_press);
+    } else {
+        handle_hotkey_toggle(&app);
+    }
+}
+
+#[tauri::command]
+fn get_trigger_state(app: AppHandle) -> TriggerStatePayload {
+    overlay::trigger_state(&app)
 }
 
 #[tauri::command]
@@ -637,7 +657,11 @@ pub fn run() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
                     if event.state == ShortcutState::Pressed {
-                        handle_shortcut(app, shortcut);
+                        // На Linux обработчик занимает поток, которого ждёт регистрация Esc,
+                        // поэтому сразу отпускаем его: иначе приложение зависло бы.
+                        let (app_handle, shortcut) = (app.clone(), *shortcut);
+                        let _ =
+                            app.run_on_main_thread(move || handle_shortcut(&app_handle, shortcut));
                     }
                 })
                 .build(),
@@ -663,6 +687,7 @@ pub fn run() {
             cancel_current,
             toggle_dictation,
             press_mic_button,
+            get_trigger_state,
             dismiss_input_trigger,
             list_audio_devices,
             get_language,

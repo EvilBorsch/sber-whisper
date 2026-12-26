@@ -365,7 +365,7 @@ pub fn configure_non_activating_window(window: &WebviewWindow) {
     ns_window.setLevel(NSStatusWindowLevel);
 }
 
-// Меняет положение и размер одним вызовом, чтобы растущая влево кнопка не дёргалась.
+// Меняет положение и размер одним вызовом, чтобы растущая кнопка не дёргалась.
 pub fn set_window_frame(window: &WebviewWindow, frame: ScreenRect) {
     let Some(ns_window) = ns_window(window) else {
         return;

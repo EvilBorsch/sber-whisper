@@ -59,6 +59,7 @@ export type UpdatePhase =
   | "idle"
   | "checking"
   | "up_to_date"
+  | "manual"
   | "available"
   | "downloading"
   | "ready"
@@ -311,6 +312,10 @@ export async function subscribeAsrEvents(handler: (payload: AsrEvent) => void): 
     return () => {};
   }
   return listen<AsrEvent>("asr_event", (event) => handler(event.payload));
+}
+
+export async function getTriggerState(): Promise<TriggerStateEvent> {
+  return invoke<TriggerStateEvent>("get_trigger_state");
 }
 
 export async function subscribeTriggerState(

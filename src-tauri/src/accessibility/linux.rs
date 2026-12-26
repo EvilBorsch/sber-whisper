@@ -4,9 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use gtk::prelude::WidgetExt;
 use sber_whisper_core::{Caret, FocusedInput, ScreenRect};
 use serde::Deserialize;
-use tauri::WebviewWindow;
+use tauri::{Manager, WebviewWindow};
 
 use super::FocusSample;
 use crate::i18n::tr;
@@ -185,10 +186,22 @@ pub fn open_accessibility_settings() -> Result<(), String> {
     Err("Could not open Linux accessibility settings automatically. Enable AT-SPI2 in your desktop settings.".to_string())
 }
 
-pub fn configure_non_activating_window(_window: &WebviewWindow) {}
+pub fn configure_non_activating_window(window: &WebviewWindow) {
+    let windows = &window.config().app.windows;
+    if let Some(config) = windows.iter().find(|w| w.label == window.label()) {
+        set_window_size(window, config.width as i32, config.height as i32);
+    }
+}
+
+// У окон с resizable: false GTK не слушает обычную смену размера и оставляет 200×200.
+fn set_window_size(window: &WebviewWindow, width: i32, height: i32) {
+    if let Ok(gtk_window) = window.gtk_window() {
+        gtk_window.set_size_request(width, height);
+    }
+}
 
 pub fn set_window_frame(window: &WebviewWindow, frame: ScreenRect) {
-    let _ = window.set_size(tauri::LogicalSize::new(frame.width, frame.height));
+    set_window_size(window, frame.width, frame.height);
     let _ = window.set_position(tauri::LogicalPosition::new(frame.x, frame.y));
 }
 

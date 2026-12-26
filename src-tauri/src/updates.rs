@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use sber_whisper_core::{is_check_due, InstallMoment};
 use serde::Serialize;
@@ -8,10 +8,12 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::{Error, Update, UpdaterExt};
 
 use crate::i18n::tr;
-use crate::{log_line, sidecar::cleanup_sidecar, tray, SharedState};
+use crate::{log_line, sidecar::stop_sidecar, tray, SharedState};
 
 const TICK: Duration = Duration::from_secs(60);
 const STARTUP_DELAY: Duration = Duration::from_secs(15);
+// За это время распознанный текст успевает вставиться в поле.
+const DICTATION_SETTLE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -19,6 +21,7 @@ enum UpdatePhase {
     Idle,
     Checking,
     UpToDate,
+    Manual,
     Available,
     Downloading,
     Ready,
@@ -82,16 +85,11 @@ pub(crate) fn available_version(app: &AppHandle) -> Option<String> {
 }
 
 fn check(app: &AppHandle) -> Result<Option<Update>, Error> {
-    // Установленный deb обновляет система, сами мы умеем заменить только AppImage.
-    #[cfg(target_os = "linux")]
-    if std::env::var_os("APPIMAGE").is_none() {
-        return Ok(None);
-    }
     let app_handle = app.clone();
     let updater = app
         .updater_builder()
         // Установщик Windows завершает процесс сам и не сможет заменить файлы работающего sidecar.
-        .on_before_exit(move || cleanup_sidecar(&app_handle))
+        .on_before_exit(move || stop_sidecar(&app_handle))
         .build()?;
     match tauri::async_runtime::block_on(updater.check()) {
         // Для этой ОС новую версию ещё не собрали: манифеста нет, и это не ошибка.
@@ -101,6 +99,14 @@ fn check(app: &AppHandle) -> Result<Option<Update>, Error> {
 }
 
 fn check_and_store(app: &AppHandle) -> Result<(), Error> {
+    // Плагин умеет заменить только AppImage, а репозитория для deb нет.
+    if cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_none() {
+        change(app, |p| {
+            p.phase = Some(UpdatePhase::Manual);
+            p.last_check = Some(SystemTime::now());
+        });
+        return Ok(());
+    }
     change(app, |p| {
         p.phase = Some(UpdatePhase::Checking);
         p.message = None;
@@ -137,7 +143,8 @@ fn download(app: &AppHandle) -> Result<(), Error> {
     };
     change(app, |p| p.phase = Some(UpdatePhase::Downloading));
     // Плагин проверяет подпись пакета до того, как вернуть его содержимое.
-    let package = tauri::async_runtime::block_on(update.download(|_, _| {}, || {}))?;
+    let package = tauri::async_runtime::block_on(update.download(|_, _| {}, || {}))
+        .inspect_err(|_| forget_update(app))?;
     log_line(app, &format!("update {} downloaded", update.version));
     change(app, |p| {
         p.package = Some(package);
@@ -146,7 +153,24 @@ fn download(app: &AppHandle) -> Result<(), Error> {
     Ok(())
 }
 
+// После неудачи ждём следующей плановой проверки, иначе фоновый цикл повторял бы её каждую минуту.
+fn forget_update(app: &AppHandle) {
+    change(app, |p| p.update = None);
+}
+
+fn wait_for_dictation_end(app: &AppHandle) {
+    let shared = app.state::<SharedState>();
+    let mut idle_since = Instant::now();
+    while idle_since.elapsed() < DICTATION_SETTLE {
+        thread::sleep(Duration::from_millis(100));
+        if shared.machine.lock().is_ok_and(|m| m.is_active()) {
+            idle_since = Instant::now();
+        }
+    }
+}
+
 fn install(app: &AppHandle) -> Result<(), Error> {
+    wait_for_dictation_end(app);
     let ready = {
         let state = app.state::<UpdateState>();
         let mut pending = state.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -157,13 +181,19 @@ fn install(app: &AppHandle) -> Result<(), Error> {
     };
     log_line(app, &format!("installing update {}", update.version));
     change(app, |p| p.phase = Some(UpdatePhase::Installing));
-    update.install(package)?;
+    update
+        .install(package)
+        .inspect_err(|_| forget_update(app))?;
+    // Пока файлы заменялись, пользователь мог начать новую диктовку.
+    wait_for_dictation_end(app);
     relaunch(app);
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
 fn relaunch(app: &AppHandle) {
+    use std::os::unix::process::CommandExt;
+
     // Новую копию запускает система, а не мы: иначе macOS приписала бы её доступы завершившемуся процессу.
     let bundle = std::env::current_exe()
         .ok()
@@ -172,10 +202,12 @@ fn relaunch(app: &AppHandle) {
         return;
     };
     let script = r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; open "$2" --args --silent"#;
+    // Приложение, запущенное при входе в систему, launchd завершает вместе со всей группой процессов.
     let spawned = std::process::Command::new("/bin/sh")
         .args(["-c", script, "relaunch"])
         .arg(std::process::id().to_string())
         .arg(bundle)
+        .process_group(0)
         .spawn();
     match spawned {
         Ok(_) => app.exit(0),
@@ -227,6 +259,10 @@ fn install_moment(app: &AppHandle) -> InstallMoment {
 }
 
 pub(crate) fn start_background_updates(app: &AppHandle) {
+    // Копия из `tauri dev` запущена не из пакета, заменять в ней нечего.
+    if tauri::is_dev() {
+        return;
+    }
     let app = app.clone();
     thread::spawn(move || {
         thread::sleep(STARTUP_DELAY);

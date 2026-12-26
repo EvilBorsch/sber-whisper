@@ -4,7 +4,7 @@ Cross-platform desktop voice-to-text app (**Windows, macOS, and Linux**) powered
 
 - **GigaAM-v4 ONNX engine** (`gigaam-v4-e2e-rnnt` default for highest RU+EN accuracy with punctuation & capitalization, plus ultra-fast `gigaam-v4-e2e-ctc` option) via `onnx-asr` (`int8` quantized CPU inference ~25–38× real-time, with optional `fp32`/`fp16` and GPU providers)
 - **Zero PyTorch & zero `ffmpeg` required** — in-memory `float32` inference with native `gigaam-vad` long-form segmentation and quiet-frame chunking fallback
-- **Mic button in text fields (Windows / macOS / Linux)**: sits at the right edge of the focused field and hides while you type. The first click starts dictation without taking focus from the field, and the button itself shows the voice level, the timer, transcription and the result. It never appears in password or read-only fields; right-click hides it for the current field, and the tray menu hides it for the current app
+- **Mic button in text fields (Windows / macOS / Linux)**: sits right next to the text cursor and hides while you type. The first click starts dictation without taking focus from the field, and the button itself shows the voice level, the timer, transcription and the result. It never appears in password or read-only fields; right-click hides it for the current field, and the tray menu hides it for the current app
 - **Global toggle hotkey** (`Ctrl+G` on Windows/Linux, `Cmd+G` on macOS): press to start, press again to insert, `Esc` to cancel
 - **Tray menu**: start or finish dictation, copy one of the last five dictations (kept in memory only), hide the button in the current app, update
 - **Automatic updates** from GitHub Releases: a new version downloads in the background and installs while you are not dictating
