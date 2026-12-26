@@ -2,11 +2,12 @@ use std::ffi::{c_char, c_void, CStr};
 use std::path::Path;
 use std::process::Command;
 use std::ptr;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use objc2::rc::autoreleasepool;
-use objc2::runtime::AnyObject;
-use objc2::{define_class, ClassType, MainThreadMarker};
+use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+use objc2::{msg_send, sel, ClassType, MainThreadMarker};
 use objc2_app_kit::{
     NSApplication, NSPanel, NSRunningApplication, NSStatusWindowLevel, NSWindow,
     NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
@@ -289,24 +290,31 @@ pub fn open_accessibility_settings() -> Result<(), String> {
     Ok(())
 }
 
-define_class!(
-    // Только NSPanel умеет принимать клики, не активируя приложение и не забирая фокус у поля ввода.
-    #[unsafe(super(NSPanel))]
-    #[name = "SberWhisperOverlayPanel"]
-    struct OverlayPanel;
-
-    impl OverlayPanel {
-        #[unsafe(method(canBecomeKeyWindow))]
-        fn can_become_key_window(&self) -> bool {
-            false
-        }
-
-        #[unsafe(method(canBecomeMainWindow))]
-        fn can_become_main_window(&self) -> bool {
-            false
-        }
+// Только NSPanel умеет принимать клики, не активируя приложение и не забирая фокус у поля ввода.
+fn overlay_panel_class() -> &'static AnyClass {
+    extern "C-unwind" fn never(_this: &AnyObject, _cmd: Sel) -> Bool {
+        Bool::NO
     }
-);
+
+    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+    CLASS.get_or_init(|| {
+        let mut builder = ClassBuilder::new(c"SberWhisperOverlayPanel", NSPanel::class())
+            .expect("overlay panel class is registered once");
+        // Это поле есть у класса окна Tauri. Подменить класс можно только на класс такого же размера.
+        builder.add_ivar::<Bool>(c"focusable");
+        unsafe {
+            builder.add_method(
+                sel!(canBecomeKeyWindow),
+                never as extern "C-unwind" fn(_, _) -> _,
+            );
+            builder.add_method(
+                sel!(canBecomeMainWindow),
+                never as extern "C-unwind" fn(_, _) -> _,
+            );
+        }
+        builder.register()
+    })
+}
 
 fn ns_window(window: &WebviewWindow) -> Option<&NSWindow> {
     let raw = window.ns_window().ok()? as *const NSWindow;
@@ -318,8 +326,11 @@ pub fn configure_non_activating_window(window: &WebviewWindow) {
         return;
     };
     // Tauri создаёт обычный NSWindow, поэтому подменяем класс уже созданного окна.
-    unsafe { AnyObject::set_class(ns_window, OverlayPanel::class()) };
+    unsafe { AnyObject::set_class(ns_window, overlay_panel_class()) };
     ns_window.setStyleMask(ns_window.styleMask() | NSWindowStyleMask::NonactivatingPanel);
+    // Флаг стиля система читает только при создании окна. Без этого вызова клик активировал бы наше приложение,
+    // и вставка ушла бы мимо поля.
+    let _: () = unsafe { msg_send![ns_window, _setPreventsActivation: true] };
     ns_window.setHidesOnDeactivate(false);
     ns_window.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces

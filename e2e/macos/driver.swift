@@ -68,18 +68,14 @@ func windowTitle() -> String {
         .flatMap { attribute($0 as! AXUIElement, kAXTitleAttribute) as? String } ?? ""
 }
 
-func targetIsFrontmost() -> Bool {
-    // NSWorkspace обновляется только через run loop, поэтому спрашиваем систему напрямую.
-    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-    let front = (list as! [[String: Any]]).first {
-        $0[kCGWindowLayer as String] as? Int == 0
-    }
-    return front?[kCGWindowOwnerPID as String] as? pid_t == targetPid
+// Окно поверх остальных ещё не значит, что клавиши придут ему: приложение должно быть активным.
+func targetIsActive() -> Bool {
+    NSRunningApplication(processIdentifier: targetPid)?.isActive == true
 }
 
 // Нажатия уходят тому, кто впереди: если пользователь переключил окно, останавливаемся, а не печатаем ему в чат.
 func requireTarget() {
-    if !targetIsFrontmost() {
+    if !targetIsActive() {
         print("STOP [\(target)] впереди другое приложение, ввод прекращён")
         exit(2)
     }
@@ -140,7 +136,7 @@ guard AXIsProcessTrusted() else {
     exit(2)
 }
 NSRunningApplication(processIdentifier: targetPid)?.activate()
-wait(5, until: targetIsFrontmost)
+wait(5, until: targetIsActive)
 
 // 1. Кнопка сама появляется у края поля.
 let appeared = wait(12) { window(idle) != nil }
@@ -152,9 +148,10 @@ if target != "vscode", let field = fieldFrame() {
 }
 
 // 2. Первый же клик начинает запись и не отнимает фокус.
+let fieldBefore = fieldFrame()
 click(CGPoint(x: button.midX, y: button.midY))
 check("первый клик начал запись", wait(2) { window(recording) != nil })
-check("фокус остался в поле", targetIsFrontmost() && focusedField() != nil)
+check("фокус остался в поле", targetIsActive() && fieldFrame() == fieldBefore)
 check("плашка снизу не мешает", window(popup) == nil)
 if let active = window(recording) {
     check("кнопка стоит на месте и выросла влево", abs(active.maxX - button.maxX) <= 1 && active.midY == button.midY)
