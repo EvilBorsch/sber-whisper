@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="ru">
+  <meta charset="utf-8" />
+  <title>Esc: 0</title>
+  <body style="font: 16px sans-serif; padding: 40px">
+    <textarea id="message" autofocus style="width: 560px; height: 140px; font: inherit"></textarea>
+    <script>
+      // Счётчик в заголовке показывает, дошёл ли Esc до страницы или его забрала отмена диктовки.
+      let escapes = 0;
+      addEventListener("keydown", (event) => {
+        if (event.key === "Escape") document.title = `Esc: ${++escapes}`;
+      });
+      setTimeout(() => document.getElementById("message").focus(), 300);
+    </script>
+  </body>
+</html>
