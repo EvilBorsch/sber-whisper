@@ -1,6 +1,8 @@
 #!/bin/sh
 # Распознаватель без окна: команды и события протокола asr_service.py идут через stdin и stdout.
 export PYTHONPATH=/usr/lib/sber-whisper
+# Файл из текущей папки не должен подменить модуль.
+export PYTHONSAFEPATH=1
 export SBER_WHISPER_MODELS_DIR=/usr/share/sber-whisper/models
 export SBER_WHISPER_THREADS="${SBER_WHISPER_THREADS:-2}"
 export SBER_WHISPER_LOG_DIR="${SBER_WHISPER_LOG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/sber-whisper}"

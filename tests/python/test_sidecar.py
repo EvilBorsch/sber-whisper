@@ -318,7 +318,8 @@ class SidecarTests(unittest.TestCase):
 
     def test_long_dictation_uses_gigaam_vad_for_segmentation(self) -> None:
         asr_service.STATE.model = self.fake_model
-        self.fake_vad.segments = [(0.5, 14.5), (16.0, 29.0), (31.0, 44.0)]
+        # Короткие паузы внутри фразы на куски её не делят.
+        self.fake_vad.segments = [(0.5, 6.0), (6.4, 14.5), (16.0, 29.0), (31.0, 44.0)]
         audio = speech_with_pauses(total_sec=45.0, pause_every_sec=15.0, pause_sec=1.0)
 
         asr_service.transcribe_worker([audio], threading.Event(), session_id=12)
@@ -501,7 +502,7 @@ class SidecarTests(unittest.TestCase):
 
             asr_service.handle_command({"command": "stop_and_transcribe", "session_id": 50})
             final = self.wait_for_event("final_transcript")
-        self.assertEqual(final["text"], "Привет привет привет привет")
+        self.assertEqual(final["text"], "Привет привет привет")
         self.assertNotIn("error", self.event_names())
 
     def test_live_transcript_is_off_by_default_and_silent_after_cancel(self) -> None:
@@ -653,8 +654,7 @@ class SidecarTests(unittest.TestCase):
         self.assertTrue(in_inference.wait(timeout=2.0))
 
         # Даже если модель выглядит просроченной, выгрузка не должна сработать во время активного инференса.
-        asr_service.STATE.model_last_used_at = time.monotonic() - 3600
-        asr_service.unload_model_if_idle(time.monotonic())
+        asr_service.unload_model_if_idle(time.monotonic() + 3600)
         self.assertIs(asr_service.STATE.model, self.fake_model)
 
         release_inference.set()
@@ -665,9 +665,9 @@ class SidecarTests(unittest.TestCase):
     def test_idle_timeout_unloads_model_and_vad_and_reloads_on_next_dictation(self) -> None:
         asr_service.STATE.model = self.fake_model
         asr_service.STATE.vad = self.fake_vad
-        asr_service.STATE.model_last_used_at = time.monotonic() - 60 * 60
+        asr_service.STATE.model_last_used_at = time.monotonic()
 
-        asr_service.unload_model_if_idle(time.monotonic())
+        asr_service.unload_model_if_idle(time.monotonic() + 3600)
         self.assertIsNone(asr_service.STATE.model)
         self.assertIsNone(asr_service.STATE.vad)
         self.assertIn("model_unloaded", self.event_names())

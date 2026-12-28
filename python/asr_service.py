@@ -787,13 +787,16 @@ def _segment_audio(audio: np.ndarray) -> list[np.ndarray]:
                     max_speech_duration_s=CHUNK_MAX_SEC,
                 )
             )
-            chunks: list[np.ndarray] = []
+            # Соседние интервалы склеиваем: по обрывку фразы модель хуже расставляет знаки и теряет слова.
+            spans: list[list[int]] = []
             for start_sec, end_sec in intervals:
                 start_idx = max(0, int(round(start_sec * SAMPLE_RATE)))
                 end_idx = min(len(audio), int(round(end_sec * SAMPLE_RATE)))
-                if end_idx > start_idx:
-                    chunks.append(audio[start_idx:end_idx])
-            return chunks
+                if spans and end_idx - spans[-1][0] <= CHUNK_MAX_SEC * SAMPLE_RATE:
+                    spans[-1][1] = end_idx
+                elif end_idx > start_idx:
+                    spans.append([start_idx, end_idx])
+            return [audio[start_idx:end_idx] for start_idx, end_idx in spans]
         except Exception as exc:
             LOGGER.warning("VAD segmentation failed (%s), falling back to energy split", exc)
 

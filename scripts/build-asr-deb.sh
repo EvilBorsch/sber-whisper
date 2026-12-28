@@ -16,7 +16,7 @@ VAD=gigaam-vad-onnx/resolve/17f30d12288ec3d3ab8daa698b8d79d6b5eabfbb
 WHEEL=onnx_asr-0.13.0-py3-none-any.whl
 
 VERSION="$(sed -n 's/^  "version": "\(.*\)",$/\1/p' "${REPO_DIR}/package.json")"
-VERSION+="+git$(git -C "${REPO_DIR}" log -1 --date=format:%Y%m%d --format=%cd.%h)"
+VERSION+="+git$(git -C "${REPO_DIR}" log -1 --date=format:%Y%m%d.%H%M%S --format=%cd.%h)"
 
 mkdir -p "${CACHE_DIR}" "${OUT_DIR}"
 cd "${CACHE_DIR}"
