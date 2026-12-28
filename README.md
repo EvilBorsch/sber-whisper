@@ -58,6 +58,20 @@ powershell -ExecutionPolicy Bypass -File scripts/build-sidecar.ps1 -Platform win
 bash scripts/build-sidecar.sh
 ```
 
+### Recognizer without the window (Ubuntu 26.04 / Debian 14)
+`bash scripts/build-asr-deb.sh` packs the sidecar and the int8 models into `artifacts/sber-whisper-asr_<version>_all.deb`, one file for x86-64 and ARM. Another program starts `sber-whisper-asr` and talks to it with the same JSON lines as the desktop app:
+
+```
+> {"command": "set_config", "config": {"live_transcript": true}}
+> {"command": "start_recording", "session_id": 1}
+< {"event": "recording_started", "session_id": 1}
+< {"event": "partial_transcript", "session_id": 1, "text": "Привет, буду"}
+> {"command": "stop_and_transcribe", "session_id": 1}
+< {"event": "final_transcript", "session_id": 1, "text": "Привет, буду через 10 минут."}
+```
+
+`live_transcript` is off by default: the desktop app shows only the final text. The model is unloaded after `model_keepalive_min` minutes without dictation; closing stdin ends the process.
+
 ## Publishing an Update
 No GitHub Actions: each OS builds and uploads its own files.
 
@@ -79,7 +93,7 @@ make test
 
 `make test` runs:
 1. Frontend Vitest suite (`npm run test`) — popup and mic button state machines (`session_id`, loading/error/cancel), hotkey recorder formatting/parsing, smoke checks
-2. Python sidecar suite (`unittest tests/python/test_sidecar.py`) — GigaAM-v4 ONNX provider selection, `gigaam-vad` + quiet-frame chunking fallback, RU+EN filler cleanup, `session_id` isolation, 5-band waveform levels, PortAudio recovery, idle unload safety
+2. Python sidecar suite (`unittest tests/python/test_sidecar.py`) — GigaAM-v4 ONNX provider selection, `gigaam-vad` + quiet-frame chunking fallback, RU+EN filler cleanup, `session_id` isolation, 5-band waveform levels, PortAudio recovery, idle unload safety, live transcript, packaged models
 3. Pure-Rust core tests (`cd src-tauri/core && cargo test`) — `DictationMachine` transitions & cancel-race protection, `AppSettings` validation/migration, mic button placement and visibility, recent dictations, quiet moments for updates
 4. Tauri Rust tests (`cd src-tauri && cargo test`)
 

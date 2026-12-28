@@ -1,0 +1,8 @@
+#!/bin/sh
+# Распознаватель без окна: команды и события протокола asr_service.py идут через stdin и stdout.
+export PYTHONPATH=/usr/lib/sber-whisper
+export SBER_WHISPER_MODELS_DIR=/usr/share/sber-whisper/models
+export SBER_WHISPER_THREADS="${SBER_WHISPER_THREADS:-2}"
+export SBER_WHISPER_LOG_DIR="${SBER_WHISPER_LOG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/sber-whisper}"
+mkdir -p "$SBER_WHISPER_LOG_DIR"
+exec python3 -m asr_service 2>"$SBER_WHISPER_LOG_DIR/asr-stderr.log"

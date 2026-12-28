@@ -1,0 +1,3 @@
+#!/bin/sh
+set -e
+find /usr/lib/sber-whisper -name __pycache__ -type d -prune -exec rm -r {} +

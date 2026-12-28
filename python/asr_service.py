@@ -63,6 +63,7 @@ CHUNK_MAX_SEC = 20.0
 CHUNK_CUT_SEARCH_SEC = 8.0
 CHUNK_CUT_FRAME_SEC = 0.02
 LEVEL_EMIT_INTERVAL_SEC = 0.033
+LIVE_INTERVAL_SEC = 0.5
 WAVEFORM_BAND_EDGES_HZ = (60.0, 250.0, 600.0, 1400.0, 3200.0, 7500.0)
 WAVEFORM_BANDS = len(WAVEFORM_BAND_EDGES_HZ) - 1
 
@@ -83,6 +84,7 @@ class RuntimeConfig:
     quantization: str = DEFAULT_QUANTIZATION
     input_device: str | None = None
     clean_fillers: bool = True
+    live_transcript: bool = False
 
 
 @dataclass
@@ -179,6 +181,20 @@ def device_label(providers: list[str]) -> str:
     return "cuda" if "CUDAExecutionProvider" in providers else "cpu"
 
 
+def load_options(name: str) -> dict[str, Any]:
+    """Модели из папки пакета и число потоков, если их задал тот, кто запустил сервис."""
+    options: dict[str, Any] = {}
+    if models_dir := os.environ.get("SBER_WHISPER_MODELS_DIR"):
+        options["path"] = Path(models_dir) / name
+    if threads := os.environ.get("SBER_WHISPER_THREADS"):
+        session = ort.SessionOptions()
+        session.intra_op_num_threads = int(threads)
+        # Без этого потоки между кусками записи крутятся вхолостую и тратят батарею.
+        session.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        options["sess_options"] = session
+    return options
+
+
 def _onnx_quantization_arg(quantization: str) -> str | None:
     return None if quantization == "fp32" else quantization
 
@@ -193,7 +209,7 @@ def _model_matches_config() -> bool:
 
 def _loading_stage(variant: str, quantization: str) -> str:
     """Первый запуск скачивает сотни мегабайт, и пользователь должен видеть именно скачивание."""
-    if onnx_asr is None:
+    if onnx_asr is None or "SBER_WHISPER_MODELS_DIR" in os.environ:
         return "loading"
     try:
         create_asr_resolver(variant, offline=True).resolve_model(quantization=_onnx_quantization_arg(quantization))
@@ -224,11 +240,12 @@ def load_model_if_needed(already_flagged: bool = False) -> None:
 
                 providers = choose_providers(quantization)
                 onnx_quant = _onnx_quantization_arg(quantization)
+                options = load_options(variant)
                 started_at = time.perf_counter()
                 LOGGER.info("loading model '%s' (quant=%s, providers=%s)", variant, quantization, providers)
 
                 try:
-                    loaded = onnx_asr.load_model(variant, quantization=onnx_quant, providers=providers)
+                    loaded = onnx_asr.load_model(variant, quantization=onnx_quant, providers=providers, **options)
                     used_providers = providers
                 except Exception as exc:
                     if providers == ["CPUExecutionProvider"]:
@@ -236,7 +253,7 @@ def load_model_if_needed(already_flagged: bool = False) -> None:
                     LOGGER.warning("failed to load '%s' on %s (%s), falling back to CPU", variant, providers, exc)
                     used_providers = ["CPUExecutionProvider"]
                     try:
-                        loaded = onnx_asr.load_model(variant, quantization=onnx_quant, providers=used_providers)
+                        loaded = onnx_asr.load_model(variant, quantization=onnx_quant, providers=used_providers, **options)
                     except Exception as cpu_exc:
                         raise RuntimeError(f"Unable to load ASR model '{variant}': {cpu_exc}") from cpu_exc
 
@@ -331,7 +348,9 @@ def load_vad_if_needed() -> Any | None:
             return None
 
         try:
-            vad = onnx_asr.load_vad(VAD_MODEL_NAME, providers=["CPUExecutionProvider"])
+            vad = onnx_asr.load_vad(
+                VAD_MODEL_NAME, providers=["CPUExecutionProvider"], **load_options(VAD_MODEL_NAME)
+            )
         except Exception as exc:
             LOGGER.warning("failed to load VAD '%s' (%s), using energy split fallback", VAD_MODEL_NAME, exc)
             return None
@@ -434,6 +453,60 @@ def level_emitter(session_id: int) -> None:
             bands = list(STATE.bands)
         emit("audio_level", session_id=session_id, level=level, bands=bands)
         time.sleep(LEVEL_EMIT_INTERVAL_SEC)
+
+
+def live_transcriber(session_id: int) -> None:
+    """Пока человек говорит, показывает распознанное.
+
+    Куски записи, до которых речь уже не вернётся, распознаются один раз, последний — заново
+    каждый раз. Итоговый текст всё равно считается по всей записи в transcribe_worker.
+    """
+    done_texts: list[str] = []
+    done_samples = 0
+    shown = ""
+    pause = LIVE_INTERVAL_SEC
+    while not STATE.shutdown_event.wait(timeout=pause):
+        with STATE.audio_lock:
+            if not STATE.recording or STATE.active_recording_session_id != session_id:
+                return
+            frames = STATE.frames[:]
+        if not frames:
+            continue
+
+        audio = np.concatenate(frames, axis=0).reshape(-1)[done_samples:]
+        chunks = split_audio(audio, SAMPLE_RATE)
+        try:
+            model, _, _ = acquire_model()
+        except Exception as exc:
+            # Пользователь узнаёт об этом из model_load_failed и из ошибки распознавания.
+            LOGGER.warning("live transcript is off, model is not available: %s", exc)
+            return
+        started_at = time.perf_counter()
+        try:
+            texts = []
+            for chunk in chunks:
+                with STATE.inference_lock:
+                    texts.append(str(model.recognize(np.ascontiguousarray(chunk), sample_rate=SAMPLE_RATE)).strip())
+        except Exception:
+            LOGGER.exception("live transcript failed")
+            return
+        finally:
+            release_model()
+
+        done_texts += texts[:-1]
+        done_samples += sum(len(chunk) for chunk in chunks[:-1])
+        text = " ".join(filter(None, [*done_texts, texts[-1]]))
+        if STATE.config.clean_fillers:
+            text = clean_transcript(text)
+
+        with STATE.audio_lock:
+            if not STATE.recording or STATE.active_recording_session_id != session_id:
+                return
+        if text != shown:
+            shown = text
+            emit("partial_transcript", session_id=session_id, text=text)
+        # Длинный кусок распознаётся дольше: процессор должен отдыхать хотя бы две трети времени.
+        pause = max(LIVE_INTERVAL_SEC, 2 * (time.perf_counter() - started_at))
 
 
 def _next_session_id(requested: Any) -> int:
@@ -590,6 +663,8 @@ def start_recording(session_id: int | None = None, device: str | int | None = No
         preload_model_in_background()
         emit("recording_started", session_id=sid)
         threading.Thread(target=level_emitter, args=(sid,), daemon=True).start()
+        if STATE.config.live_transcript:
+            threading.Thread(target=live_transcriber, args=(sid,), daemon=True).start()
         LOGGER.info("recording started (session_id=%s, device=%r)", sid, selected_device)
     except Exception as exc:
         with STATE.audio_lock:
@@ -902,6 +977,7 @@ def set_config(config: dict[str, Any]) -> None:
     model_variant = config.get("model_variant")
     quantization = config.get("quantization")
     clean_fillers = config.get("clean_fillers")
+    live_transcript = config.get("live_transcript")
 
     model_changed = False
     with STATE.model_state_lock:
@@ -933,6 +1009,9 @@ def set_config(config: dict[str, Any]) -> None:
 
         if isinstance(clean_fillers, bool):
             STATE.config.clean_fillers = clean_fillers
+
+        if isinstance(live_transcript, bool):
+            STATE.config.live_transcript = live_transcript
 
         should_reload = False
         if model_changed:

@@ -478,6 +478,71 @@ class SidecarTests(unittest.TestCase):
         self.assertTrue(all(0.0 <= b <= 1.0 for b in level_event["bands"]))
         self.assertGreater(max(level_event["bands"]), 0.0)
 
+    def test_live_transcript_shows_text_while_speaking_and_final_covers_whole_recording(self) -> None:
+        asr_service.STATE.model = self.fake_model
+        self.fake_model.text = "Ну, привет"
+        asr_service.handle_command({"command": "set_config", "config": {"live_transcript": True}})
+        with patch.object(asr_service, "LIVE_INTERVAL_SEC", 0.02):
+            asr_service.handle_command({"command": "start_recording", "session_id": 50})
+            speech = speech_with_pauses(50.0, 5.0, 0.4)
+            asr_service.audio_callback(speech[: 3 * SR].reshape(-1, 1), 3 * SR, None, None)
+            partial = self.wait_for_event("partial_transcript")
+            self.assertEqual((partial["session_id"], partial["text"]), (50, "Привет"))
+
+            # Речь длиннее одного прохода модели: законченные куски второй раз не распознаются.
+            asr_service.audio_callback(speech[3 * SR :].reshape(-1, 1), 47 * SR, None, None)
+            self.wait_for_event("partial_transcript", predicate=lambda e: e["text"] == "Привет привет привет")
+            self.fake_model.chunk_durations.clear()
+            deadline = time.monotonic() + 2.0
+            while len(self.fake_model.chunk_durations) < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertGreaterEqual(len(self.fake_model.chunk_durations), 2)
+            self.assertLess(max(self.fake_model.chunk_durations), 20.0)
+
+            asr_service.handle_command({"command": "stop_and_transcribe", "session_id": 50})
+            final = self.wait_for_event("final_transcript")
+        self.assertEqual(final["text"], "Привет привет привет привет")
+        self.assertNotIn("error", self.event_names())
+
+    def test_live_transcript_is_off_by_default_and_silent_after_cancel(self) -> None:
+        asr_service.STATE.model = self.fake_model
+        with patch.object(asr_service, "LIVE_INTERVAL_SEC", 0.02):
+            asr_service.handle_command({"command": "start_recording", "session_id": 51})
+            asr_service.audio_callback(speech_with_pauses(1.0, 0.5, 0.1).reshape(-1, 1), SR, None, None)
+            time.sleep(0.1)
+            asr_service.handle_command({"command": "cancel_current", "session_id": 51})
+            self.assertNotIn("partial_transcript", self.event_names())
+
+            asr_service.handle_command({"command": "set_config", "config": {"live_transcript": True}})
+            in_model = threading.Event()
+            release_model = threading.Event()
+
+            def cancelled_while_recognizing() -> None:
+                in_model.set()
+                release_model.wait(timeout=3.0)
+
+            self.fake_model.on_recognize = cancelled_while_recognizing
+            asr_service.handle_command({"command": "start_recording", "session_id": 52})
+            asr_service.audio_callback(speech_with_pauses(1.0, 0.5, 0.1).reshape(-1, 1), SR, None, None)
+            self.assertTrue(in_model.wait(timeout=2.0))
+            asr_service.handle_command({"command": "cancel_current", "session_id": 52})
+            release_model.set()
+            time.sleep(0.1)
+        self.assertNotIn("partial_transcript", self.event_names())
+
+    def test_packaged_models_load_from_their_folder_with_limited_threads(self) -> None:
+        packaged = {"SBER_WHISPER_MODELS_DIR": "/usr/share/sber-whisper/models", "SBER_WHISPER_THREADS": "2"}
+        with patch.dict(asr_service.os.environ, packaged):
+            asr_service.handle_command({"command": "init"})
+            self.wait_for_event("model_loaded")
+            asr_service.load_vad_if_needed()
+
+        self.assertEqual(self.wait_for_event("model_loading")["stage"], "loading")
+        models = Path("/usr/share/sber-whisper/models")
+        self.assertEqual(self.load_model_calls[0]["path"], models / "gigaam-v4-e2e-rnnt")
+        self.assertEqual(self.load_model_calls[0]["sess_options"].intra_op_num_threads, 2)
+        self.assertEqual(self.load_vad_calls[0]["path"], models / "gigaam-vad")
+
     def test_list_devices_filters_inputs_and_marks_default(self) -> None:
         fake_devices = [
             {"name": "Built-in Mic", "max_input_channels": 2, "hostapi": 0},

@@ -1,0 +1,3 @@
+#!/bin/sh
+set -e
+[ "$1" != configure ] || py3compile /usr/lib/sber-whisper
