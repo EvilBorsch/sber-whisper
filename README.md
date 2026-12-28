@@ -15,7 +15,7 @@ Cross-platform desktop voice-to-text app (**Windows, macOS, and Linux**) powered
 ## Platform Permissions & Notes
 - **Windows:** UI Automation works out of the box. Overlay windows use `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` and physical mixed-DPI positioning so clicking the mic badge never steals focus.
 - **macOS:** Runs as a menu-bar app (no Dock icon). Left-click the menu bar icon to open the window, right-click for the menu. The app needs two permissions, **Microphone** and **Accessibility**, and the window guides you through both. If Sber Whisper is not in the system list, the window can show the app in Finder so you can drag it there. If the switch is on but access is still missing, macOS remembers an older build: use "Request again". Builds are not notarized by Apple, so the first launch of a downloaded `.dmg` needs System Settings → Privacy & Security → **Open Anyway**.
-- **Linux:** Input-field detection uses **AT-SPI2** (with graceful degradation when disabled). Text insertion supports both **X11** (`enigo`) and **Wayland** (`wtype` or `ydotool`; if neither is installed on Wayland, text is copied to clipboard with a clear notice).
+- **Linux:** Input-field detection uses **AT-SPI2** (with graceful degradation when disabled). Text insertion supports both **X11** (`enigo`) and **Wayland** (`wtype` or `ydotool`; if neither is installed on Wayland, text is copied to clipboard with a clear notice). Starting the app again opens its settings, so it also works on desktops without a tray. On Wayland an app can neither take a global hotkey nor learn where a field is: bind `sber-whisper --toggle` to a key in the desktop settings (press to start, press again to insert); the mic button works on X11 only.
 
 ## Stack
 - **Desktop shell:** Tauri v2 + Rust (`src-tauri` + pure-Rust `sber-whisper-core`)
@@ -29,7 +29,7 @@ Cross-platform desktop voice-to-text app (**Windows, macOS, and Linux**) powered
 - Python 3.10+ (build machine only; end users install bundled `.exe` / `.dmg` / `.AppImage` / `.deb`)
 - **Windows:** Visual Studio 2022 (`Desktop development with C++`) and Windows 10/11 SDK
 - **macOS:** Xcode Command Line Tools
-- **Linux:** Tauri v2 GTK3/WebKit2GTK dev libraries (`libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `libxdotool-dev`)
+- **Linux:** Tauri v2 GTK3/WebKit2GTK dev libraries (`libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `libgtk-layer-shell-dev`, `libxdotool-dev`)
 
 ## Quick Start
 ```bash
@@ -71,6 +71,9 @@ bash scripts/build-sidecar.sh
 ```
 
 `live_transcript` is off by default: the desktop app shows only the final text. The model is unloaded after `model_keepalive_min` minutes without dictation; closing stdin ends the process.
+
+### ARM desktop app from an x86-64 PC (Ubuntu 26.04)
+`bash scripts/build-arm64-deb.sh SYSROOT` cross-builds the desktop app without its own sidecar; the package depends on `sber-whisper-asr` from the section above. How to make `SYSROOT` is written in the script.
 
 ## Publishing an Update
 No GitHub Actions: each OS builds and uploads its own files.

@@ -224,6 +224,10 @@ fn find_sidecar_binary(app: &AppHandle) -> Result<PathBuf, String> {
         }
     }
 
+    // Пакет sber-whisper-asr: сборка для Linux может идти без своего распознавателя.
+    #[cfg(target_os = "linux")]
+    candidates.push(PathBuf::from("/usr/bin/sber-whisper-asr"));
+
     for path in candidates {
         checked.push(path.clone());
         if path.exists() {
@@ -340,10 +344,7 @@ fn start_sidecar_process(app: &AppHandle) -> Result<SidecarProcess, String> {
             .join("Scripts")
             .join("python.exe");
         #[cfg(not(target_os = "windows"))]
-        let venv_python = script_dir
-            .join(".venv-sidecar")
-            .join("bin")
-            .join("python");
+        let venv_python = script_dir.join(".venv-sidecar").join("bin").join("python");
 
         if venv_python.exists() {
             attempts.push((
@@ -446,7 +447,10 @@ fn spawn_stdout_reader(app: AppHandle, stdout: ChildStdout, pid: u32) {
         };
 
         if was_current && !shared.shutdown.load(Ordering::SeqCst) {
-            log_line(&app, &format!("sidecar pid={pid} stdout closed unexpectedly"));
+            log_line(
+                &app,
+                &format!("sidecar pid={pid} stdout closed unexpectedly"),
+            );
             crate::handle_sidecar_disconnected(&app);
         }
     });

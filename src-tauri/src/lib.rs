@@ -602,6 +602,11 @@ fn setup_app(app: &AppHandle) -> Result<(), String> {
     }
 
     overlay::setup(app);
+    // Окно без смены размера полноэкранный рабочий стол растягивает как картинку.
+    #[cfg(target_os = "linux")]
+    settings_window(app)?
+        .set_resizable(true)
+        .map_err(|e| e.to_string())?;
     tray::build(app)?;
     let registered = parse_shortcut(&settings.hotkey).and_then(|shortcut| {
         app.global_shortcut()
@@ -627,29 +632,50 @@ fn setup_app(app: &AppHandle) -> Result<(), String> {
     }
 
     init_sidecar(app);
-    accessibility::start_monitor(app.clone());
+    // Координаты полей на Wayland отсчитываются от окна, а не от экрана: кнопку ставить некуда.
+    #[cfg(target_os = "linux")]
+    let fields_have_place = !paste::is_wayland_session();
+    #[cfg(not(target_os = "linux"))]
+    let fields_have_place = true;
+    if fields_have_place {
+        accessibility::start_monitor(app.clone());
+    }
     updates::start_background_updates(app);
 
-    // Автозапуск передаёт --silent; ручной запуск на macOS сразу открывает окно с проверкой доступов.
-    #[cfg(target_os = "macos")]
-    if !std::env::args().any(|arg| arg == "--silent") {
-        if let Err(e) = open_settings_window(app.clone()) {
-            log_line(
-                app,
-                &format!("failed to open settings window at launch: {e}"),
-            );
-        }
-    }
+    // На macOS в окне проверяются доступы, а на Linux значка в трее может и не быть.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    handle_launch(app, std::env::args());
 
     log_line(app, "application setup complete");
 
     Ok(())
 }
 
+// Автозапуск передаёт --silent, сочетание клавиш рабочего стола — --toggle: на Wayland приложение не может занять своё.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn handle_launch(app: &AppHandle, args: impl IntoIterator<Item = String>) {
+    let args: Vec<String> = args.into_iter().collect();
+    if args.iter().any(|arg| arg == "--toggle") {
+        handle_hotkey_toggle(app);
+    } else if !args.iter().any(|arg| arg == "--silent") {
+        if let Err(e) = show_settings_window(app) {
+            log_line(app, &format!("failed to open settings at launch: {e}"));
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let builder = tauri::Builder::default();
+    // Повторный запуск передаёт свои аргументы уже работающему приложению.
+    #[cfg(target_os = "linux")]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+        let app_handle = app.clone();
+        let _ = app.run_on_main_thread(move || handle_launch(&app_handle, args));
+    }));
+
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-    let mut app = tauri::Builder::default()
+    let mut app = builder
         .manage(SharedState::new(AppSettings::default()))
         .manage(updates::UpdateState::default())
         .plugin(tauri_plugin_store::Builder::default().build())

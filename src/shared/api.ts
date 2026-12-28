@@ -36,6 +36,7 @@ export interface PermissionsStatus {
   accessibility: boolean;
   accessibility_problem: string | null;
   microphone: boolean;
+  wayland: boolean;
 }
 
 export interface RuntimeStatus {
@@ -231,6 +232,7 @@ export async function getPermissionsStatus(): Promise<PermissionsStatus> {
       accessibility: !demo,
       accessibility_problem: demo ? "Установите python3-gi и gir1.2-atspi-2.0." : null,
       microphone: demo !== "all-missing",
+      wayland: false,
     };
   }
   return invoke<PermissionsStatus>("get_permissions_status");

@@ -6,6 +6,7 @@ pub struct PermissionsStatus {
     pub accessibility: bool,
     pub accessibility_problem: Option<&'static str>,
     pub microphone: bool,
+    pub wayland: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -25,6 +26,10 @@ pub fn check_permissions_status() -> PermissionsStatus {
         microphone: macos::microphone_granted(),
         #[cfg(not(target_os = "macos"))]
         microphone: true,
+        #[cfg(target_os = "linux")]
+        wayland: crate::paste::is_wayland_session(),
+        #[cfg(not(target_os = "linux"))]
+        wayland: false,
     }
 }
 

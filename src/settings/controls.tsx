@@ -7,7 +7,7 @@ export function Row({
 }: {
   label: string;
   hint?: string;
-  children: React.ReactNode;
+  children?: React.ReactNode;
 }) {
   return (
     <div className="setting-row">

@@ -89,7 +89,7 @@ fn send_paste_keystroke() -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn is_wayland_session() -> bool {
+pub(crate) fn is_wayland_session() -> bool {
     std::env::var("XDG_SESSION_TYPE")
         .map(|v| v.eq_ignore_ascii_case("wayland"))
         .unwrap_or(false)
@@ -100,22 +100,19 @@ fn send_paste_keystroke() -> Result<(), String> {
     use std::process::Command;
 
     if is_wayland_session() {
-        if let Ok(status) = Command::new("wtype")
-            .args(["-M", "ctrl", "-k", "v", "-m", "ctrl"])
-            .status()
-        {
-            if status.success() {
-                return Ok(());
-            }
-        }
-
-        if let Ok(status) = Command::new("ydotool")
-            .args(["key", "29:1", "47:1", "47:0", "29:0"])
-            .status()
-        {
-            if status.success() {
-                return Ok(());
-            }
+        let tools: [(&str, &[&str]); 2] = [
+            ("wtype", &["-M", "ctrl", "-k", "v", "-m", "ctrl"]),
+            ("ydotool", &["key", "29:1", "47:1", "47:0", "29:0"]),
+        ];
+        // wtype возвращает 0 и тогда, когда рабочий стол не дал ему печатать: отказ виден только в stderr.
+        let pasted = tools.iter().any(|(tool, args)| {
+            Command::new(tool).args(*args).output().is_ok_and(|output| {
+                output.status.success()
+                    && !String::from_utf8_lossy(&output.stderr).contains("error")
+            })
+        });
+        if pasted {
+            return Ok(());
         }
 
         return Err("Wayland paste failed: neither wtype nor ydotool succeeded".to_string());
@@ -140,8 +137,8 @@ fn paste_failure_message() -> &'static str {
     #[cfg(target_os = "linux")]
     if is_wayland_session() {
         return tr(
-            "Текст в буфере обмена. Для автовставки в Wayland установите wtype или ydotool.",
-            "Text is on the clipboard. Install wtype or ydotool to insert it automatically on Wayland.",
+            "Текст в буфере обмена. Для автовставки нужны wtype и разрешение рабочего стола.",
+            "Text is on the clipboard. Inserting it needs wtype and the desktop's permission.",
         );
     }
     if cfg!(target_os = "macos") {

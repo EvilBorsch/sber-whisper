@@ -3,7 +3,7 @@ import type { PermissionsStatus } from "../shared/api";
 import { needsPermissionOnboarding } from "./permissions";
 
 function status(platform: string, accessibility: boolean, microphone: boolean): PermissionsStatus {
-  return { platform, accessibility, accessibility_problem: accessibility ? null : "Нет доступа", microphone };
+  return { platform, accessibility, accessibility_problem: accessibility ? null : "Нет доступа", microphone, wayland: false };
 }
 
 describe("needsPermissionOnboarding", () => {

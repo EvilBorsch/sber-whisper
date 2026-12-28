@@ -37,7 +37,7 @@ interface TabProps {
   apply: (patch: Partial<AppSettings>) => void;
 }
 
-function GeneralTab({ settings, apply }: TabProps) {
+function GeneralTab({ settings, apply, permissions }: TabProps & { permissions: PermissionsStatus }) {
   const appearanceLabel = tr("Оформление", "Appearance");
   const autoLaunchLabel = tr("Запускать при входе", "Launch at login");
   const autoUpdateLabel = tr("Обновлять автоматически", "Update automatically");
@@ -45,15 +45,25 @@ function GeneralTab({ settings, apply }: TabProps) {
   return (
     <>
       <Section title={tr("Диктовка", "Dictation")}>
-        <Row
-          label={tr("Сочетание клавиш", "Shortcut")}
-          hint={tr(
-            "Первое нажатие начинает запись, второе вставляет текст, Esc отменяет",
-            "Press to start, press again to insert, Esc cancels",
-          )}
-        >
-          <HotkeyRecorder value={settings.hotkey} onChange={(hotkey) => apply({ hotkey })} isMac={IS_MAC} />
-        </Row>
+        {permissions.wayland ? (
+          <Row
+            label={tr("Сочетание клавиш", "Shortcut")}
+            hint={tr(
+              "Wayland не даёт приложениям своих сочетаний. В настройках рабочего стола назначьте сочетание для команды: sber-whisper --toggle",
+              "Wayland gives apps no shortcuts of their own. In the desktop settings, bind a key to the command: sber-whisper --toggle",
+            )}
+          />
+        ) : (
+          <Row
+            label={tr("Сочетание клавиш", "Shortcut")}
+            hint={tr(
+              "Первое нажатие начинает запись, второе вставляет текст, Esc отменяет",
+              "Press to start, press again to insert, Esc cancels",
+            )}
+          >
+            <HotkeyRecorder value={settings.hotkey} onChange={(hotkey) => apply({ hotkey })} isMac={IS_MAC} />
+          </Row>
+        )}
       </Section>
 
       <Section title={tr("Приложение", "App")}>
@@ -460,7 +470,7 @@ function SettingsApp() {
               {error}
             </p>
           )}
-          {tab === "general" && <GeneralTab settings={settings} apply={apply} />}
+          {tab === "general" && <GeneralTab settings={settings} apply={apply} permissions={permissions} />}
           {tab === "voice" && (
             <VoiceTab settings={settings} apply={apply} devices={devices} runtime={runtime} />
           )}

@@ -7,7 +7,7 @@ use crate::{accessibility, log_line, tray, SharedState};
 // Ширина окна кнопки во время диктовки; те же размеры капсулы заданы в trigger.css.
 const RECORDING_WIDTH: i32 = 124;
 const TRANSCRIBING_WIDTH: i32 = 60;
-const POPUP_BOTTOM_GAP: f64 = 12.0;
+pub(crate) const POPUP_BOTTOM_GAP: f64 = 12.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

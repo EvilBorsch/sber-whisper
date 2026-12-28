@@ -5,12 +5,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use gtk::prelude::WidgetExt;
+use gtk_layer_shell::{Edge, Layer, LayerShell};
 use sber_whisper_core::{Caret, FocusedInput, ScreenRect};
 use serde::Deserialize;
 use tauri::{Manager, WebviewWindow};
 
 use super::FocusSample;
 use crate::i18n::tr;
+use crate::overlay::POPUP_BOTTOM_GAP;
+use crate::paste::is_wayland_session;
 
 const HELPER_RESTART_COOLDOWN: Duration = Duration::from_secs(5);
 
@@ -155,7 +158,12 @@ fn has_python_atspi() -> bool {
 }
 
 pub fn accessibility_problem() -> Option<&'static str> {
-    if !check_atspi_bus() {
+    if is_wayland_session() {
+        Some(tr(
+            "На Wayland приложение не знает, где на экране поле ввода.",
+            "On Wayland the app cannot tell where a field is on the screen.",
+        ))
+    } else if !check_atspi_bus() {
         Some(tr(
             "Включите специальные возможности (AT-SPI2) в настройках рабочего стола.",
             "Enable Desktop Accessibility (AT-SPI2) in your desktop environment settings.",
@@ -190,6 +198,17 @@ pub fn configure_non_activating_window(window: &WebviewWindow) {
     let windows = &window.config().app.windows;
     if let Some(config) = windows.iter().find(|w| w.label == window.label()) {
         set_window_size(window, config.width as i32, config.height as i32);
+    }
+    if window.label() != "popup" || !gtk_layer_shell::is_supported() {
+        return;
+    }
+    // Обычное окно на Wayland композитор ставит сам и отдаёт ему фокус, поэтому плашка — слой поверх окон.
+    if let Ok(popup) = window.gtk_window() {
+        popup.unrealize();
+        popup.init_layer_shell();
+        popup.set_layer(Layer::Overlay);
+        popup.set_anchor(Edge::Bottom, true);
+        popup.set_layer_shell_margin(Edge::Bottom, POPUP_BOTTOM_GAP as i32);
     }
 }
 
